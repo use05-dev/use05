@@ -191,7 +191,9 @@ impl<'a> Handover<'a> {
     /// Everything the check user still has running, which could hold the output pipes open or
     /// outlive the proof. Only ever another user than this one, and never root (`check_user_ready`).
     fn stop_its_processes(&self) {
-        let _ = quiet("sudo", &["-n", "-u", self.user, "--", "kill", "-KILL", "-1"]).status();
+        // The shell's own `kill`: the program of that name differs between systems, and the Rust
+        // coreutils of Ubuntu 26.04 left the processes running.
+        let _ = quiet("sudo", &["-n", "-u", self.user, "--", "sh", "-c", "kill -KILL -1"]).status();
     }
 }
 
