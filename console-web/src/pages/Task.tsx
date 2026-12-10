@@ -1,6 +1,6 @@
 import { openResult, sealTo, useView, view } from "../records";
 import { Fragment, useEffect, useState } from "react";
-import { checksLine, get, post, storyRows } from "../api";
+import { checksLine, contractRows, get, post, storyRows } from "../api";
 import { friendly, signStatement } from "../passkey";
 import { Crumbs, Link, Loading, Paths, Seal, Verdict, When, go } from "../ui";
 
@@ -22,6 +22,7 @@ export function Task({ repo, id }: { repo: string; id: string }) {
   const request = data.approvals.find((a: any) => a.status !== "dismissed");
   const checks = checksLine(d);
   const story = storyRows(d);
+  const contract = contractRows(d);
 
   return (
     <div className="stack-lg">
@@ -73,6 +74,20 @@ export function Task({ repo, id }: { repo: string; id: string }) {
 
       {(gate.testing?.length > 0 || findings.some((f: any) => String(f.code).startsWith("TESTING_"))) && <Tested task={t} repo={repo} tree={d.tree} gate={gate} policy={data.testing} mine={data.mine} done={reload} />}
 
+      {contract.length > 0 && (
+        <section className="panel stack">
+          <h2>What it has to show</h2>
+          <dl className="story">
+            {contract.map((r, i) => (
+              <Fragment key={i}>
+                <dt className="small">{r.label}</dt>
+                <dd className={r.attention ? "attention-text" : ""}>{r.text}</dd>
+              </Fragment>
+            ))}
+          </dl>
+        </section>
+      )}
+
       <section className="panel stack">
         <h2>The plan</h2>
         {d.goal && <p>{d.goal}</p>}
@@ -92,7 +107,7 @@ export function Task({ repo, id }: { repo: string; id: string }) {
             <div key={i} className="stack" style={{ borderTop: i ? "1px solid var(--line)" : 0, paddingTop: i ? 12 : 0 }}>
               <div className="row"><strong>{f.message}</strong></div>
               {f.paths?.length > 0 && <Paths items={f.paths} max={8} />}
-              <p className="small muted">{f.effect === "approval" ? "A person must approve this." : f.effect === "deny" ? "This is refused." : f.effect === "warn" ? "A warning." : ""}{f.next ? ` At a terminal: ${f.next}` : ""}</p>
+              <p className="small muted">{f.effect === "approval" ? "A person must approve this." : f.effect === "deny" ? "This is refused." : f.effect === "warn" ? "A warning." : ""}{f.next ? (f.next.startsWith("reply ") ? ` Or ${f.next.replaceAll("`", "")}` : ` At a terminal: ${f.next}`) : ""}</p>
             </div>
           ))}
         </section>

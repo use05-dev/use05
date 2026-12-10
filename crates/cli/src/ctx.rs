@@ -8,6 +8,7 @@ use use05_core::gate::{GateInput, GateResult, evaluate};
 use use05_core::policy::{POLICY_PATH, Policy};
 use use05_core::task::{Store, Task};
 use use05_core::time::now_secs;
+use use05_core::census::Ledger;
 use use05_core::{Error, Result, git, org};
 
 pub struct Ctx {
@@ -73,7 +74,8 @@ impl Ctx {
         use05_core::repos::touch(&store.dirs);
         let mut task = match task_id {
             Some(id) => Some(store.load(id)?),
-            None if current => store.current(),
+            // Inside an agent, its own session's task: several sessions can share a checkout.
+            None if current => use05_core::inbox::agent_session().and_then(|(_, session)| store.for_session(&session)).or_else(|| store.current()),
             None => None,
         };
         let top = store.dirs.top.clone();
@@ -198,7 +200,23 @@ impl Ctx {
             (_, use05_core::policy::Severity::Allow) | (None, _) => None,
             (Some(t), _) => t.fresh.as_ref().and_then(|f| use05_core::fresh::stale(self.top(), f, target.head_commit.as_deref())),
         };
+        let questions = self.task.as_ref().filter(|t| self.store.load(&t.id).is_ok()).map(|t| Ledger::load(&self.store.state_dir(), &t.id).questions).unwrap_or_default();
+        let (mut census_open, census_exempt, census_items) = self.census_of(&target.oid);
+        // What waits on a question does not hold the rest.
+        census_open.retain(|item| !questions.iter().any(|q| q.answer.is_none() && q.blocks.iter().any(|b| b == item)));
+        // Only Claude Code has the checking subagents; asking them of other work would never end.
+        // The same holds for skills: only Claude Code's hooks see them used.
+        let ledger = self.task.as_ref().filter(|t| t.agent.as_ref().is_some_and(|a| a.kind == "claude-code") && self.store.load(&t.id).is_ok()).map(|t| Ledger::load(&self.store.state_dir(), &t.id));
+        // Claude Code and Codex both carry a person's reply.
+        let replies = self.task.as_ref().filter(|t| self.store.load(&t.id).is_ok()).map(|t| Ledger::load(&self.store.state_dir(), &t.id).replies);
         let mut result = evaluate(&GateInput {
+            census_open: &census_open,
+            census_exempt: &census_exempt,
+            reviews: ledger.as_ref().map(|l| l.reviews.as_slice()),
+            skills: ledger.as_ref().map(|l| l.skills.as_slice()),
+            census_items: &census_items,
+            replies: replies.as_deref(),
+            questions: &questions,
             top: self.top(),
             policy: &self.policy,
             trust: &self.trust,
@@ -247,6 +265,55 @@ fn default_base(top: &Path, spec: &str) -> (Option<String>, Option<String>) {
 
 
 impl Ctx {
+    /// Remember what each declared census lists, so that what is later removed is still known.
+    pub fn record_baseline(&self) {
+        let (Some(task), true) = (&self.task, !self.policy.census.is_empty()) else { return };
+        let Some(card) = task.intent.as_ref().filter(|c| !c.census.is_empty()) else { return };
+        let Ok(target) = self.target(Some("worktree")) else { return };
+        let mut ledger = Ledger::load(&self.store.state_dir(), &task.id);
+        let mut grew = false;
+        for def in self.policy.census.iter().filter(|d| card.census.contains(&d.name)) {
+            let Ok(items) = use05_core::census::items(self.top(), &target.oid, def, &self.policy.rule) else { continue };
+            let known = ledger.baseline.entry(def.name.clone()).or_default();
+            for item in items {
+                if !known.contains(&item) {
+                    known.push(item);
+                    grew = true;
+                }
+            }
+        }
+        if grew {
+            let _ = ledger.save(&self.store.state_dir(), &task.id);
+        }
+    }
+
+    /// The current task's census items that are still open, and those exempt, as "census: item".
+    /// A census that cannot be taken counts as open: it must never read as covered.
+    fn census_of(&self, tree: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let (mut open, mut exempt, mut all) = (Vec::new(), Vec::new(), Vec::new());
+        let Some(task) = &self.task else { return (open, exempt, all) };
+        let Some(card) = &task.intent else { return (open, exempt, all) };
+        // Only where the ledger is: a task rebuilt from its declaration (CI, another machine) has
+        // none, and a census command is never run in someone else's checkout.
+        if card.census.is_empty() || self.store.load(&task.id).is_err() {
+            return (open, exempt, all);
+        }
+        let ledger = Ledger::load(&self.store.state_dir(), &task.id);
+        for def in self.policy.census.iter().filter(|d| card.census.contains(&d.name)) {
+            match use05_core::census::items(self.top(), tree, def, &self.policy.rule) {
+                Ok(items) => {
+                    all.extend(ledger.baseline.get(&def.name).into_iter().flatten().filter(|i| !items.contains(i)).cloned());
+                    all.extend(items.iter().cloned());
+                    let (o, e) = ledger.split(def, &items);
+                    open.extend(o.iter().map(|i| format!("{}: {i}", def.name)));
+                    exempt.extend(e.iter().map(|(i, why)| format!("{}: {i} ({why})", def.name)));
+                }
+                Err(e) => open.push(format!("{}: {}", def.name, e.message)),
+            }
+        }
+        (open, exempt, all)
+    }
+
     /// Has a person approved this task's current intent card, under the current rules?
     pub fn intent_approved(&self) -> bool {
         use use05_core::evidence::classify;

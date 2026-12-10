@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use tempfile::TempDir;
+use use05_core::contract::{Criterion, TaskClass};
 use use05_core::evidence::{Holder, Trust, TrustedKey};
 use use05_core::gate::{Decision, Effect, GateInput, GateResult, StaleBase, evaluate};
 use use05_core::intent::{IntentCard, Scope};
@@ -134,6 +135,9 @@ impl Ctx<'_> {
             stale_base: self.stale.as_ref(),
             pushing_to,
             default_branch,
+            census_open: &[], census_items: &[], skills: None, replies: None, questions: &[],
+            census_exempt: &[],
+            reviews: None,
         })
         .unwrap()
     }
@@ -183,6 +187,7 @@ fn task_with(card: Option<IntentCard>, outcome: Option<&str>) -> Task {
         finished: None,
         session: None,
         sealed: None,
+        first_declared: None,
         revisions: Vec::new(),
         request: None,
         head: None,
@@ -667,7 +672,7 @@ fn it_works_on_a_repository_whose_base_is_empty() {
     let id = identify(dir.path(), "index").unwrap();
     let trust = Trust::default();
     let policy = Policy::default();
-    let r = evaluate(&GateInput { top: dir.path(), policy: &policy, trust: &trust, task: None, base_tree: None, target_tree: &id.oid, target_digest: &id.sha256, now: now_secs(), late: &[], overlaps: &[], log: None, stale_base: None, pushing_to: None, default_branch: None }).unwrap();
+    let r = evaluate(&GateInput { top: dir.path(), policy: &policy, trust: &trust, task: None, base_tree: None, target_tree: &id.oid, target_digest: &id.sha256, now: now_secs(), late: &[], overlaps: &[], log: None, stale_base: None, pushing_to: None, default_branch: None, census_open: &[], census_items: &[], skills: None, replies: None, questions: &[], census_exempt: &[], reviews: None }).unwrap();
     assert_eq!(r.decision, Decision::Allow);
     assert_eq!(r.changed.len(), 1);
     let _ = git::EMPTY_TREE;
@@ -743,11 +748,51 @@ fn risk_not_approved_is_not_doubled_with_protected_path_or_intent_not_approved()
 
     let repo = Repo::new();
     repo.write("src/billing/charge.rs", "pub fn charge() {}\n");
-    let mut c = ctx(&repo, Policy::default(), vec![]);
+    let mut always = Policy::default();
+    always.intent.mode = IntentMode::Always;
+    let mut c = ctx(&repo, always, vec![]);
     c.task = Some(task_with(Some(scoped("src/billing/**")), None));
     let r = c.gate();
     assert!(codes(&r).contains(&"INTENT_NOT_APPROVED"), "{:?}", codes(&r));
     assert!(!codes(&r).contains(&"RISK_NOT_APPROVED"), "{:?}", codes(&r));
+}
+
+/// A risky change whose plan was approved once and has since been rewritten: what the gate asks.
+fn gate_after_a_rewritten_plan(mode: IntentMode, rewrites: &[&str]) -> Vec<GateResult> {
+    let repo = Repo::new();
+    let person = key(10);
+    repo.write("src/billing/charge.rs", "pub fn charge() {}\n");
+    let mut policy = Policy::default();
+    policy.intent.mode = mode;
+    let old = scoped("src/billing/old/**").digest();
+    let mut said = approval(ApprovalScope::Intent, Vote::Approve, &policy, "alice", 3600);
+    said.intent_sha256 = Some(old.clone());
+    let envelope = seal(&Statement::new(vec![intent_subject(&old)], said), &person).to_json_bytes();
+    store::put(repo.path(), &old, &envelope, &key_id(&person.verifying_key())).unwrap();
+    let mut c = ctx(&repo, policy, vec![trusted("alice", Role::Approver, &person)]);
+    rewrites
+        .iter()
+        .map(|scope| {
+            c.task = Some(task_with(Some(scoped(scope)), None));
+            c.gate()
+        })
+        .collect()
+}
+
+#[test]
+fn a_plan_is_not_approved_and_a_risky_change_asks_once() {
+    for r in gate_after_a_rewritten_plan(IntentMode::Inferred, &["src/billing/**", "src/**", "**"]) {
+        let asking: Vec<_> = r.findings.iter().filter(|f| f.effect == Effect::Approval).collect();
+        assert_eq!(asking.len(), 1, "{:?}", codes(&r));
+        assert_eq!(asking[0].code, "RISK_NOT_APPROVED");
+        assert_eq!(asking[0].next.as_deref(), Some("use05 approve --outcome"));
+    }
+}
+
+#[test]
+fn a_policy_that_asks_for_plan_approval_still_voids_it_when_the_plan_changes() {
+    let r = gate_after_a_rewritten_plan(IntentMode::Always, &["src/**"]).remove(0);
+    assert!(codes(&r).contains(&"INTENT_CHANGED"), "{:?}", codes(&r));
 }
 
 #[test]
@@ -805,9 +850,9 @@ fn with_no_recorded_owner_the_earliest_signed_approval_names_the_owner() {
     c.task = Some(task_with(None, None));
     let (_, tree, digest) = repo.stage();
     let mut later = approval(ApprovalScope::Outcome, Vote::Approve, &policy, "bob", 3600);
-    later.created = "2026-10-30T12:00:00Z".into();
+    later.created = rfc3339(now_secs() - 3600);
     let mut earlier = approval(ApprovalScope::Outcome, Vote::Approve, &policy, "alice", 3600);
-    earlier.created = "2026-10-30T09:00:00Z".into();
+    earlier.created = rfc3339(now_secs() - 4 * 3600);
     // Filed in the "wrong" order: the earlier approval is stored second.
     file_outcome_approval(&repo, &tree, &digest, later, &bob);
     file_outcome_approval(&repo, &tree, &digest, earlier, &alice);
@@ -845,7 +890,7 @@ fn a_garbage_timestamp_never_wins_ownership_and_a_typeless_record_is_not_newer()
     let mut garbage = approval(ApprovalScope::Outcome, Vote::Approve, &policy, "bob", 3600);
     garbage.created = "".into();
     let mut real = approval(ApprovalScope::Outcome, Vote::Approve, &policy, "alice", 3600);
-    real.created = "2026-10-30T09:00:00Z".into();
+    real.created = rfc3339(now_secs() - 4 * 3600);
     file_outcome_approval(&repo, &tree, &digest, garbage, &bob);
     file_outcome_approval(&repo, &tree, &digest, real, &alice);
     let brief = use05_core::brief::build(c.task.as_ref(), c.gate(), &tree, "staged files", None, None);
@@ -1805,3 +1850,142 @@ fn a_machine_key_named_for_a_person_never_counts_as_their_owner_approval_or_bypa
     }
 }
 
+
+// ---------------------------------------------------------------------------- contracts
+
+fn contract(class: TaskClass, criteria: &[(&str, &[&str])]) -> IntentCard {
+    IntentCard {
+        class: Some(class),
+        criteria: criteria.iter().map(|(id, run)| Criterion { id: (*id).into(), check: "it works".into(), run: run.iter().map(|a| (*a).into()).collect(), artifacts: Vec::new() }).collect(),
+        ..IntentCard::default()
+    }
+}
+
+fn committed(repo: &Repo, path: &str, body: &str) {
+    repo.write(path, body);
+    repo.git(&["add", "-A"]);
+    repo.git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base"]);
+}
+
+fn under(repo: &Repo, policy: Policy, card: IntentCard) -> GateResult {
+    let mut c = ctx(repo, policy, vec![]);
+    c.task = Some(task_with(Some(card), None));
+    c.gate()
+}
+
+fn held<'a>(r: &'a GateResult, code: &str) -> &'a use05_core::gate::Finding {
+    r.findings.iter().find(|f| f.code == code).unwrap_or_else(|| panic!("no {code} in {:?}", codes(r)))
+}
+
+#[test]
+fn under_a_contract_work_left_out_quietly_is_denied_and_without_one_nothing_changes() {
+    let repo = Repo::new();
+    committed(&repo, "src/a.js", "export const a = 1;\n");
+    repo.write("src/a.js", "export const a = 1;\n// TODO: the other half\nexport const featureIdle = false;\n");
+    let r = under(&repo, Policy::default(), contract(TaskClass::Refactor, &[]));
+    assert_eq!(r.decision, Decision::Deny);
+    assert_eq!(held(&r, "SHRINK_TODO").paths, ["src/a.js:2"]);
+    assert_eq!(held(&r, "SHRINK_FLAG_OFF").paths, ["src/a.js:3"]);
+
+    let mut permitted = contract(TaskClass::Refactor, &[]);
+    permitted.allow = vec!["todo".into(), "flag-off".into()];
+    let r = under(&repo, Policy::default(), permitted);
+    assert_eq!((r.decision, held(&r, "SHRINK_TODO").effect), (Decision::ApprovalRequired, Effect::Approval));
+
+    let r = under(&repo, Policy::default(), IntentCard::default());
+    assert!(!codes(&r).iter().any(|c| c.starts_with("SHRINK")), "{:?}", codes(&r));
+}
+
+#[test]
+fn a_criterion_must_pass_on_the_change_and_for_a_bugfix_have_failed_before_it() {
+    let repo = Repo::new();
+    let machine = key(1);
+    let argv: &[&str] = &["sh", "-c", "grep -q fixed src.txt"];
+    committed(&repo, "src.txt", "broken\n");
+    repo.write("src.txt", "fixed\n");
+    let mut c = ctx(&repo, Policy::default(), vec![trusted("machine", Role::Local, &machine)]);
+    c.task = Some(task_with(Some(contract(TaskClass::Bugfix, &[("A1", argv)])), None));
+    let r = c.gate();
+    assert!(held(&r, "CHECK_MISSING").next.as_deref().unwrap().starts_with("use05 prove -- sh -c "));
+    held(&r, "BASELINE_UNPROVEN");
+
+    prove_and_store(&repo, argv, "A1", &machine);
+    let r = c.gate();
+    assert!(!codes(&r).contains(&"CHECK_MISSING"), "{:?}", codes(&r));
+    held(&r, "BASELINE_UNPROVEN");
+
+    let bare = under(&repo, Policy::default(), contract(TaskClass::Bugfix, &[]));
+    held(&bare, "CRITERION_MISSING");
+}
+
+#[test]
+fn criteria_dropped_after_the_first_plan_ask_a_person() {
+    let repo = Repo::new();
+    repo.write("src/a.js", "export const a = 2;\n");
+    let mut task = task_with(Some(contract(TaskClass::Feature, &[("A1", &["true"])])), None);
+    task.revisions = vec![use05_core::task::Revision { intent: contract(TaskClass::Feature, &[("A1", &["false"])]), intent_sha256: "x".into(), sealed: now_rfc3339() }];
+    let mut c = ctx(&repo, Policy::default(), vec![]);
+    c.task = Some(task);
+    assert_eq!(held(&c.gate(), "CRITERIA_CHANGED").effect, Effect::Approval);
+}
+
+#[test]
+fn a_small_task_that_grows_is_held_as_a_feature() {
+    let repo = Repo::new();
+    repo.write("a.txt", "x\n");
+    let r = under(&repo, Policy::default(), contract(TaskClass::Small, &[]));
+    assert_eq!(r.decision, Decision::Allow, "{:?}", codes(&r));
+    repo.write("a.txt", &"x\n".repeat(200));
+    let r = under(&repo, Policy::default(), contract(TaskClass::Small, &[]));
+    held(&r, "TASK_PROMOTED");
+    held(&r, "CRITERION_MISSING");
+}
+
+#[test]
+fn a_file_that_grows_past_the_limit_is_denied_and_one_already_past_it_may_shrink() {
+    let repo = Repo::new();
+    let mut policy = Policy::default();
+    policy.done.max_file_lines = 3;
+    committed(&repo, "big.txt", &"x\n".repeat(10));
+    repo.write("big.txt", &"x\n".repeat(8));
+    assert!(!codes(&ctx(&repo, policy.clone(), vec![]).gate()).contains(&"FILE_TOO_LARGE"));
+    repo.write("new.txt", &"x\n".repeat(4));
+    held(&ctx(&repo, policy, vec![]).gate(), "FILE_TOO_LARGE");
+}
+
+#[test]
+fn a_policy_that_does_not_use_the_done_rules_keeps_its_digest() {
+    let text = toml::to_string(&Policy::default()).unwrap();
+    assert!(!text.contains("[done]") && !text.contains("census"), "{text}");
+    let card = serde_json::to_string(&IntentCard::default()).unwrap();
+    assert!(!card.contains("class") && !card.contains("criteria") && !card.contains("census"), "{card}");
+}
+
+#[test]
+fn moved_lines_and_ordinary_state_are_not_work_left_out() {
+    let repo = Repo::new();
+    committed(&repo, "src/a.js", "// TODO: old, somebody else's\nexport const a = 1;\n");
+    repo.write("src/a.js", "export const a = 1;\n");
+    repo.write("src/b.js", "// TODO: old, somebody else's\nconst [featureOpen, setFeatureOpen] = useState(false);\n");
+    repo.write("test/b.test.js", "const props = { feature: false };\n");
+    let r = under(&repo, Policy::default(), contract(TaskClass::Refactor, &[]));
+    assert!(!codes(&r).iter().any(|c| c.starts_with("SHRINK")), "{:?}", codes(&r));
+}
+
+#[test]
+fn changed_check_settings_ask_a_person_rather_than_sending_the_agent_round() {
+    let repo = Repo::new();
+    repo.write("tsconfig.json", "{}\n");
+    let r = under(&repo, Policy::default(), contract(TaskClass::Refactor, &[]));
+    assert_eq!(held(&r, "SHRINK_CONFIG").effect, Effect::Approval);
+}
+
+#[test]
+fn a_small_edit_to_a_file_already_over_the_limit_is_not_held() {
+    let repo = Repo::new();
+    let mut policy = Policy::default();
+    policy.done.max_file_lines = 3;
+    committed(&repo, "big.txt", &"x\n".repeat(10));
+    repo.write("big.txt", &"x\n".repeat(11));
+    assert!(!codes(&ctx(&repo, policy, vec![]).gate()).contains(&"FILE_TOO_LARGE"));
+}

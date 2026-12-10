@@ -6,6 +6,11 @@ How to install 05, set it up in a repository, work with it day to day, and confi
 - [Set up a repository](#set-up-a-repository)
 - [Working with an agent](#working-with-an-agent)
 - [Working by hand](#working-by-hand)
+- [Contracts and the done gate](#contracts-and-the-done-gate)
+- [Rules for the project](#rules-for-the-project)
+- [While you are away](#while-you-are-away)
+- [Specialists, skills and connectors](#specialists-skills-and-connectors)
+- [Platform adapters, self-test and packaging](#platform-adapters-self-test-and-packaging)
 - [Reading the brief](#reading-the-brief)
 - [Approving, rejecting and bypassing](#approving-rejecting-and-bypassing)
 - [Testing before a push](#testing-before-a-push)
@@ -24,7 +29,8 @@ How to install 05, set it up in a repository, work with it day to day, and confi
 
 - **A sealed plan.** Before its first edit, an agent declares what it will do and where (`use05 start`). 05 seals the declaration where the agent cannot change it, and holds the agent and its subagents to it.
 - **Receipts.** `prove` runs a check on an exact git tree and signs the result: an in-toto statement in a DSSE envelope, signed with Ed25519 (see [Receipt format](receipts.md)). Anyone can verify one offline with `use05 verify`. Receipts live on ordinary `05-receipts/<key>` branches, so they travel with the repository.
-- **A gate of fixed rules.** No model judges anything. The gate compares the plan, the files changed, the evidence on the exact tree, approvals and protected paths, and answers allow, wait, approval required or deny. A change is held to the rules at its base, never its own, so it cannot loosen them.
+- **A gate of fixed rules.** No model passes a change. The gate compares the plan, the files changed, the evidence on the exact tree, approvals and protected paths, and answers allow, wait, approval required or deny. A change is held to the rules at its base, never its own, so it cannot loosen them.
+- **Done is a gate.** For a task with a contract, a stop with work still open goes back to the agent with what is missing ([Contracts and the done gate](#contracts-and-the-done-gate)). Checking subagents, where you turn them on, can hold work back and never pass it.
 - **A record you can check later.** What the agent did (tools, paths and decisions; never contents or prompts) is a hash-chained log, sealed by signed receipts as the work happens and countersigned by CI. Anyone with the repository and the public keys can check it.
 - **Honest about strength.** The agent's hooks and the pre-push hook are advisory: an agent running as you can reach them. Evidence signed by a CI runner key the agent cannot read, with a required check on your Git host, is what enforces. `use05 doctor` and the brief say which is which.
 - **What it is not.** Not an agent, not a code reviewer powered by a model, not a Git host. 05 shows what was checked; it does not judge whether a change is correct.
@@ -99,6 +105,7 @@ Then `init` lists exactly what it changed, and what is still not covered. It:
 - creates a signing key for this machine;
 - at a terminal, makes your approver key, if you have none yet (Touch ID on a Mac that has it; see below);
 - installs hooks for Claude Code (if `.claude/` exists) and Codex (if `.codex/` exists);
+- writes `.05/bootstrap.sh`, so a clone gets the same 05 (below);
 - installs a git pre-push hook;
 - adds a short block to `AGENTS.md` so agents know how 05 works.
 
@@ -106,11 +113,31 @@ At a terminal, `init` then offers to commit what it wrote as "Set up 05"; otherw
 
 `use05 init --no-hooks` skips the hooks, `--no-agents-md` leaves `AGENTS.md` alone, and `--ci github` also writes the CI workflow. `use05 uninstall` reverses exactly what `init` did.
 
-To approve changes you need an approver key that an agent cannot use. `init` makes one at a terminal; to make one yourself:
+For approvals that prove who approved, you need an approver key that an agent cannot use (a [reply in the agent session](#approving-rejecting-and-bypassing) is easier and proves less). `init` makes one at a terminal; to make one yourself:
 ```sh
 use05 key new --approver
 ```
 On a Mac it offers **Touch ID**: the key is made inside the Mac's Secure Enclave and never leaves it, and the Secure Enclave signs only when you are there, with Touch ID or, on a Mac without a sensor, your Mac's password in the system's own dialog. Elsewhere, or with `--passphrase`, the key is protected by a passphrase the agent does not have. `--touch-id` asks for Touch ID outright. You can have both; break glass (`use05 bypass`) needs the passphrase key. A Touch ID approval is a passkey signature co-signed by this machine, so CI checks it as it checks a phone's: see [Phone approvals in CI](turn-on-the-ci-gate.md#phone-approvals-in-ci).
+
+### Everyone who clones it
+
+Commit what `init` wrote and the setup travels with the repository: the rules, the hooks (`.claude/settings.json`, `.codex/hooks.json`), the checking subagents and `.05/bootstrap.sh`.
+
+- **Claude Code** runs the script when a session starts: it installs this version of 05 with npm if the machine lacks it, then runs `use05 init --join`, which makes the machine's key and the pre-push hook and changes nothing committed. If 05 still is not there, the agent is refused edits and commands until it is.
+- **Anyone else** runs `sh .05/bootstrap.sh` once.
+- **Node projects:** at a terminal, `init` offers to add `@use05/cli` to the dev dependencies, so installing the project installs 05 and joins the clone. Commit the updated lockfile.
+- **Claude Code on the web** runs the repository's hooks in a session with one repository, so it works as above; it does not in sessions with several.
+- **Codex cloud:** add `sh .05/bootstrap.sh` to the environment's setup script. Whether Codex cloud runs repository hooks is not documented, so rely on the CI gate there.
+
+This reaches people working normally. Anyone can switch it off on their own machine: only the CI gate applies the rules to everyone. `--this-checkout-only` keeps the hooks to your checkout and commits nothing that brings 05 along, and running `init` again leaves such a setup as it is until you ask with `--shared-hooks`. A clone you ran `use05 uninstall` in is not set up again by a session or an install.
+
+### Have your agent write the rules
+
+```sh
+use05 init --scan
+```
+
+Your installed coding agent (Claude Code, else Codex; `--scan-with` picks) reads the project with reading tools only and proposes checks, rules, censuses, migration, action and protection settings from what it finds. `require_contract` and `verify` are proposed on. You see every line and accept or refuse the lot at the terminal; nothing is written or run before that. Each proposed check, rule and census is then tried once: a check that fails already is added as not required, so it does not block your first task. A scan only adds or tightens, and keeps what your policy already says. Without a terminal the proposal is saved under `.git/05/` and nothing changes. The guided setup offers the same thing. It uses your agent's plan, and what a model proposes from a project is only as good as what it found: read it.
 
 ## Working with an agent
 
@@ -122,7 +149,7 @@ With Claude Code or Codex, most of 05 runs on its own through the hooks. Work as
    use05 start "Cap payment retries at three" --scope "src/billing/**" --check test
    ```
    The hook seals the plan, so a later change to it shows. If another agent's plan already covers that area, the agent is told who holds it.
-3. **The agent works.** Before each tool call, the hook refuses what the policy forbids: a force push, `git reset --hard`, `--no-verify`, an edit to a protected or locked path without approval, a read of a do-not-read file. Each refusal tells the agent why, and is recorded.
+3. **The agent works.** Before each tool call, the hook refuses what the policy forbids: a force push, `git reset --hard`, `--no-verify`, an edit to a locked path or to 05's own rules, a read of a do-not-read file. Other protected paths may be edited, and the finished change waits for a person (with `[intent] mode = "always"`, the edit itself waits). Each refusal tells the agent why, and is recorded.
 4. **The agent stops.** The hook runs the required checks on the change and signs the result. It runs those that have run before and whose last run fits the time budget (60 seconds by default); slower ones are left for the pre-push hook and CI. If a check fails, or the change skipped files a `[[require]]` rule says must change with it, Claude Code is asked to fix it before finishing. The agent can record what it says it did with `use05 finish --outcome "…"`.
 5. **You read one line, in the agent's window.** When Claude Code stops and 05 has nothing to ask of it, 05 tells you where the work stands and the one thing to do, if any, and says it again only when it changes:
    ```text
@@ -185,6 +212,143 @@ The same plan as flags: `use05 start "Cap payment retries" --goal "…" --scope 
 
 **Another task than the current one.** `brief`, `finish` and `land` work on the current task; `--task <id>` names another (bare `use05` shows ids). With `--task`, `brief` and `approve` look at that task's own checkout (the worktree its branch is checked out in), wherever you run them. `approve` without `--task` picks for you; see [Approving](#approving-rejecting-and-bypassing). `brief`, `prove`, `approve` and `bypass` look at the staged files, else the working tree; `--tree index`, `--tree worktree` or `--tree <commit>` picks.
 
+## Contracts and the done gate
+
+An agent says "done"; you find what is missing. A contract moves that loop inside 05. It applies to a task that says what class it is (`use05 start --class bugfix …`), or to every task with `[done] require_contract = true`. Without either, nothing here applies.
+
+When the agent stops with something it can fix still open, 05 sends it back with each rule, where, and the fix, at most `[done] retries` times (5), then lets it go and says what is still open. What only you can settle, an approval, never holds the agent. Nor does a stop that changed nothing, or one that ends in a question to you (the work still cannot land until the gate allows it). The count starts again with your next request. It is judged on what `git add` has staged, if anything is, and a file the agent edited and left unstaged is named. Codex is sent back the same way.
+
+**Criteria.** A card file (`use05 start --card task.toml`) can say how done is shown:
+
+```toml
+class = "bugfix"          # feature | bugfix | refactor | audit-fix | behavior-change | perf | infra | small
+
+[[criteria]]
+id = "A1"
+check = "retries stop after three"
+run = ["npm", "test", "--", "retry"]
+```
+
+Each must be proved on the finished tree (`use05 prove -- <command>`). `feature` needs at least one. For `bugfix`, `behavior-change` and `perf` it must also have failed on the tree the work started from (`use05 prove --tree <base> -- <command>`), or passing shows nothing. Dropping or rewriting a criterion after the first plan asks a person.
+
+**Nothing left out quietly.** Under a contract these deny the change until the agent takes them out: added `TODO` or `FIXME` markers and stand-ins such as `todo!()`; skipped or focused tests; a flag or feature switch added already off; weakened tests. Changed lint or CI settings ask you instead, since they are sometimes the work itself. A line only moved is not counted as added. A plan may permit a kind (`allow = ["todo"]`, also `skip`, `flag-off`, `config`, `tests`); then a person confirms it once. These are line rules, not understanding: they catch the usual ways work is left out, not every way.
+
+**Class rules.** `audit-fix` must name a census. `infra` is approved by a person. `small` asks for no criteria, until the change passes `[done] small_files` (3) or `small_lines` (60); then it is held as a feature.
+
+**Census.** So that "all of it" is not what the agent remembers, the policy names how to list what is in scope:
+
+```toml
+[[census]]
+name = "screens"
+files = ["src/screens/**"]
+
+[[census]]
+name = "raw-colours"
+run = ["rg", "-n", "#[0-9a-fA-F]{6}", "src"]
+findings = true     # it lists what is wrong: done means it prints nothing
+```
+
+A task names it (`--census screens`). Every item is open until marked: `use05 census done screens src/screens/a.tsx --by test` (naming a required check, or a check or criterion of the task; a scanner's items cannot be marked done) or `use05 census exempt screens … --reason "…"`, which a person approves. The census is taken again each time, so a new item reopens the task. `use05 census` shows the list. The ledger is kept on this machine; CI does not see it, takes no census and holds nothing for it.
+
+**File size.** `[done] max_file_lines = 400` denies a change that takes a file past it. A file already longer is left alone.
+
+### Sign-off by separate roles
+
+With `[done] verify = true`, a task under a contract (not `small`) is also not done until two other agents have looked: a **verifier**, which runs the checks and the behaviour itself, and a **reviewer**, which hunts for what was left out. `use05 init` writes them as Claude Code subagents in `.claude/agents/` (with a **planner** and a **test author** you can use too). Each records `use05 review --as <role> --pass|--block --note "<evidence>"` for the exact tree; more work needs it again, though editing only Markdown notes does not. They can hold work back and never pass it: every rule above still applies (a block counts against the retries).
+
+For a large task, the `05-executor` subagent does one independent part in a git worktree of its own, so several can work at once; the main agent merges the parts and the checks and census run again on the merged result. The checking roles run on a cheaper model. The hooks refuse a sign-off from the agent that did the work, edits by the planner, verifier and reviewer, and source edits by the test author. This is advisory like all hooks, and the sign-off is a model's judgment, so it can be wrong in either direction. A session that starts (or a subagent) is told the task, its criteria, census and last sign-off. Sign-offs are kept on this machine, asked only of Claude Code's work, and CI does not see them.
+
+## Rules for the project
+
+These go in the policy and hold every change, with or without a contract.
+
+```toml
+[[rule]]                         # lines no change may add
+name = "no-raw-colour"
+files = ["src/**"]
+except = ["src/styles/tokens.css"]
+pattern = "#[0-9a-fA-F]{6}"      # a regular expression, matched line by line
+why = "use a colour token"       # said to the agent, also right after the edit
+severity = "deny"                # approval | warn
+
+[[census]]
+name = "colours"
+rule = "no-raw-colour"           # every line that breaks it already, for a clean-up task
+
+[done]
+tests_for = ["src/data/**"]      # a change here brings a change to a test
+
+[database]
+migrations = ["db/migrations/**"]
+rollback = true                  # a new .sql needs a .down.sql beside it, or a `-- rollback:` line
+
+[[action]]                       # what an agent may do: deny | ask | log
+command = "terraform\\s+apply"
+decision = "deny"
+why = "CI applies plans"
+
+[[action]]
+tool = "mcp__*__send*"           # a connector's tools, by name
+decision = "ask"
+
+[[skill]]
+name = "ui-audit"                # has to have been used when these files change
+when = ["src/components/**"]     # or classes = ["audit-fix"]; forbidden = true refuses one
+# pin = "<sha256>"               # refuse a project skill whose files changed; the refusal says the digest
+```
+
+A rule refuses only lines the change adds, so a project that breaks one already is not blocked. Changing or removing a migration that was there, and a new migration that drops or empties something, ask you. A `perf` or `audit-fix` task writes an analysis of the whole (`--analysis docs/analysis.md`) before it changes source, naming every census item, including ones the work removes; with `[done] review_analysis = true`, the reviewer passes the analysis first (off by default: it costs rounds). Where the policy has censuses, `perf`, `behavior-change` and `audit-fix` tasks name one. Under a contract, changed screenshot baselines ask you.
+
+The `[[action]]` and `[[skill]]` rules work through the agent's hooks, so they are advisory, and skills are seen only in Claude Code. A command rule matches the command's text: it catches the usual form, not every way of writing it. Run `use05 init` again to move an earlier setup's hooks to ones that see connector and skill calls.
+
+**Real-app, performance and cloud checks** are your own commands: a Playwright run, a load test with a budget, `terraform plan` with a policy tool. Make each a `[[check]]` or a task's criterion; 05 runs it on the exact tree and holds the change to the result. 05 does not drive an app, simulator or cloud itself.
+
+`use05 doctor --stats` counts what 05 held back on this machine and why, so a rule that blocks good work can be found.
+
+## While you are away
+
+**Ask without stopping.** `use05 ask "Which TTL?" --recommend "one minute"` queues a decision; `--blocks "census: item"` leaves what waits on it out of the ledger. Everything else goes on. When the agent stops, it puts the open questions to you together, and you reply `05 answer 1` to take the recommendation or `05 answer 1 <yours>`; at a terminal, `use05 ask --answer 1 "<yours>"`. The change does not land with a question open. Answers are added to the project memory.
+
+**Memory and handoff.** `use05 memory add "<fact>"` keeps a stable fact in `05-MEMORY.md`, committed and reviewed with your change; each new session is told the newest. `use05 handoff` prints where a task stands: plan, files, what remains, open questions and sign-offs.
+
+**Digest.** `use05 digest` lists what waits for you, what finished and what was assumed in the last 24 hours (`--hours`).
+
+**Stuck work.** A finding that holds an agent three times, or a count that does not fall, tells it to change approach. After the retries you get what blocks it, your choices and a recommendation.
+
+## Specialists, skills and connectors
+
+```toml
+[[review]]                  # a specialist has to sign off: ui | perf | db | cloud | security
+role = "db"
+when = ["db/**"]            # or classes = ["perf"]
+
+[mcp]
+ask_writes = true           # ask before a connector tool that sends, creates, changes or deletes
+per_minute = 60             # through the proxy
+
+[[source]]                  # which connector is the record for what; the agent is told
+mcp = "linear"
+holds = "tasks"
+
+[[action]]
+tool = "mcp__github__*"
+decision = "deny"
+roles = ["verifier"]        # only that role (or "main"); classes = [...] for only some tasks
+
+[git]
+branch = "^(feat|fix)/"
+commit = "^(feat|fix|chore|docs|test|refactor)(\\(.+\\))?: "
+protected = ["main"]        # an agent does not commit here
+```
+
+`use05 skills` lists the project's skills and their rules; `use05 skills add <folder or git url>` (a person) copies one in to read, with the line that pins it. `use05 mcp` lists configured servers, what rules apply and how often each was called; `use05 mcp audit` lists the calls. To hold a stdio connector for any client, make its command `use05 mcp proxy <name> -- <the real command>`: it applies the rules, refuses what would need a person, limits the rate, records each call and removes this machine's secrets from answers. It does not cover connectors reached over HTTP. `use05 policy check "<command, tool or path>"` says whether it is auto, auto-log, ask or deny.
+
+## Platform adapters, self-test and packaging
+
+`use05 adapter web|process|ios|android|cloud` writes a script into `05-adapters/` that launches, drives, measures and keeps evidence in `05-evidence/` (add that to `.gitignore`); make it a `[[check]]` or a criterion. `web` holds request and load budgets, throttles the network, screenshots each screen and fails on page errors and basic accessibility faults (it needs Playwright). `process` measures memory, CPU and open handles after idling. `ios` and `android` run your UI tests in a simulator or emulator and say so when there is none. `cloud` reads a Terraform plan for destroyed data, public exposure, broad permissions, encryption, backups, region and cost.
+
+`use05 doctor --self-test` breaks each guard on purpose and reports any that does not hold. `use05 brief --bundle <dir>` writes a task's verdict, plan, ledger, actions and proof files into one folder. `use05 init --plugin <dir>` writes the hooks and subagents as a Claude Code plugin (sign-offs are asked only in repositories that also have the subagent files `init` writes); `--managed-settings` prints what an administrator installs so they cannot be switched off. A criterion can list `artifacts` it must leave behind, `[done] warn_file_lines` mentions long files and `max_minutes` says when a task is over its time.
+
 ## Reading the brief
 
 `use05 brief` is the one page a person reads instead of the diff. `use05 brief --json` prints the same as data.
@@ -237,7 +401,7 @@ The agent's window and the bare page say the same in a few words: "05: allowed, 
 ## Approving, rejecting and bypassing
 
 ```sh
-use05 approve --intent       # approve a plan before the work, when the policy asks for it
+use05 approve --intent       # approve a plan before the work: asked for only with [intent] mode = "always"
 use05 approve --outcome      # approve the finished change (the default)
 use05 approve --reject --reason "Retries must stay at five"
 ```
@@ -247,6 +411,10 @@ use05 approve --reject --reason "Retries must stay at five"
 You confirm with Touch ID (or your Mac's password) when you have a Touch ID approver key, else with your approver passphrase; `--passphrase-stdin` always uses the passphrase key. An approval is signed, tied to the exact content and the policy, and expires after `approvals.expire_days` (7 by default).
 
 **Then it lands.** An approval of a task's finished change that counts, for work the gate now allows, lands it: without asking when `[branches] land = "auto"` or with `--land`, else after "Land it on main now?" at the terminal. Then it is pushed, as after `use05 land`. Without a terminal and without either, the next step says `use05 land --task <id>`. An approval filed from your console lands the work the same way when the policy lands automatically. If the change moves on, the approval no longer counts and the brief says so. So does an approval prepared elsewhere that is dated ahead or made to last longer than `approvals.expire_days`: 05 checks the dates against your policy, not against what the approval says.
+
+**Replying in the agent session.** With `[approvals] session = true` (set in a new policy), you can approve where you already are, including from your phone through Claude Code's or Codex's remote control. When an agent's finished work needs a person, it asks you, with a code; reply with just `05 approve <code>`, or `05 reject <code> <why>`. The reply counts for the exact content you were shown, under the current policy, until `approvals.expire_days`; if anything changes, 05 asks again.
+
+It proves much less than a signed approval. It names nobody, it is a note on this machine and not a signed record, CI does not see it, and an agent set on cheating, with a shell on your machine, could forge it, although the hooks refuse the obvious ways. So it never covers a change to 05's own rules, hooks or CI workflows, an [owner rule](#owners-of-paths), a hotfix or a promotion, and it is not offered at all where `approvals.min` is more than 1. Set `session = false` to require signed approvals only. Codex shows the code in `use05 brief` and when it declares; Claude Code is sent back once to ask.
 
 **Across machines and CI.** Approvals and receipts live on ordinary git branches (`05-receipts/<key>`). Add `--push` to `approve`, `bypass` or `prove` to push that branch to `origin`, and `use05 brief --fetch` pulls everyone else's first. In scripts, `--passphrase-stdin` reads the passphrase from the first line of stdin instead of the terminal (for `approve`, `bypass` and `key new --approver`).
 
@@ -672,6 +840,8 @@ Pushing: Git LFS uploads a push's large files from the `pre-push` hook, and git 
 
 ## Organisation rules
 
+Besides the settings below, an organisation's rules can require contracts and sign-offs (`done_require_contract`, `done_verify`), cap file length (`done_max_file_lines`), add `[[rule]]`, `[[action]]` and `[[skill]]` entries and `database_migrations`, and forbid approval by reply (`approvals_session = false`). Like everything there, they only add or tighten.
+
 An organisation can set a minimum for every repository: rules a repository can tighten but never loosen. 05 reads it on each machine and shows it in `use05 policy` as `[org]`.
 
 1. Write the minimum as TOML. The settings use the policy's names joined with `_`:
@@ -713,7 +883,7 @@ Everything else is in [Your own console](console.md).
 | Command | What it does |
 |---|---|
 | `use05` | One page for the repository: who needs you, who is working, what finished, which controls are on. Outside a repository, every repository 05 is used in. On a terminal the first entry is the next thing to do, and Enter does it. |
-| `use05 init` | Set up this repository, asking a few questions on a terminal: policy, keys, hooks. Shows exactly what it changes. Also `--team`, `--target`, `--env`, `--defaults`, `--guided`. |
+| `use05 init` | Set up this repository, asking a few questions on a terminal: policy, keys, hooks. Shows exactly what it changes. Also `--team`, `--target`, `--env`, `--defaults`, `--guided`, `--scan`, `--join`, `--this-checkout-only`, `--plugin`, `--managed-settings`. |
 | `use05 start "<title>" --scope <glob>` | Begin a task: what you are about to do and where. Several patterns go in one `--scope`, separated by spaces or commas, or in several. Also `--goal`, `--exclude`, `--check`, `--no-new-deps`; `--hotfix <env>` starts a hotfix from that environment's branch ([Hotfixes and merging back](#environments-and-promotion)). |
 | `use05 finish --outcome "<text>"` | Record what was done, in the author's words. Treated as a claim, never a fact. |
 | `use05 prove [names] [-- command]` | Run checks on the change and sign the result. |
@@ -723,9 +893,18 @@ Everything else is in [Your own console](console.md).
 | `use05 land` | Move an allowed change into its target branch, then clean up its branch and worktree. `--push` pushes the landing branch afterwards; at a terminal it asks. |
 | `use05 promote <env>` | Promote into an environment from the one below it when its rules allow, then confirm the deploy. `--check` judges every rule and changes nothing (`use05 brief --promote <env>` is the one page); `--no-wait` leaves confirming to `--confirm`, which asks the environment's probes what it runs; `--rollback` goes back to where the newest promotion found it, with a new commit; `--back` merges the environment above back into it, after a hotfix. `use05 promote <destination>` pushes to a `[[destination]]` or exports a folder to it. See [Environments and promotion](#environments-and-promotion). |
 | `use05 discard <task>` | Throw abandoned work away: its worktree and branch, here and on origin, after showing what would be lost. Needs a person at the terminal; `--unsigned` and `--signed` for a passkey. |
+| `use05 census` | List what a task under a contract must cover; `done … --by <check>` or `exempt … --reason`. |
+| `use05 review` | A verifier's or reviewer's sign-off of the finished tree, or its block, with what it saw. |
+| `use05 ask [question]` | Queue a decision for you and carry on; `--recommend`, `--blocks`; `--answer <n>` at a terminal. |
+| `use05 memory [add <fact>]` | Project facts, committed in `05-MEMORY.md`. |
+| `use05 handoff` | Where the current task stands. |
+| `use05 digest` | What waits for you, what finished, what was assumed. |
+| `use05 skills [add <source>]` | The skills agents may use; copy one in to read and pin. |
+| `use05 mcp [audit|proxy]` | Connectors: configured, allowed, called; a proxy for stdio ones. |
+| `use05 adapter <kind>` | Write a web, process, ios, android or cloud test script into the project. |
 | `use05 verify <receipt>` | Check a receipt offline: no account, no network. |
-| `use05 policy` | The effective policy, and where each setting came from. `set`, `add` and `remove` change one rule; `--edit` changes it through the setup questions. |
-| `use05 doctor` | Check the setup, and how strongly each control is enforced. |
+| `use05 policy` | The effective policy, and where each setting came from. `set`, `add` and `remove` change one rule; `--edit` changes it through the setup questions; `check <action>` says auto, ask or deny. |
+| `use05 doctor` | Check the setup, and how strongly each control is enforced. `--stats` counts what was held back; `--self-test` breaks each guard on purpose. |
 | `use05 key new --approver` | Create your approver key: Touch ID on a Mac that has it (`--touch-id`), else passphrase-protected (`--passphrase`). `use05 key show` lists this machine's keys. |
 | `use05 gate` | The gate on its own: `--git-hook pre-push` is what the pre-push hook runs; `--ci` proves the required checks with the runner key, then gates (what the CI workflow runs; `--push` keeps the runner's receipts). |
 | `use05 policy org-sign` | Sign an organisation's rules. See [Organisation rules](#organisation-rules). |

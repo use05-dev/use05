@@ -75,6 +75,18 @@ export function storyRows(detail?: { story?: any } | null): { label: string; tex
   return rows;
 }
 
+/// What the task promised and who has looked, in rows. Empty for a task with no class.
+export function contractRows(detail?: { contract?: any } | null): { label: string; text: string; attention?: boolean }[] {
+  const c = detail?.contract;
+  if (!c || typeof c.class !== "string") return [];
+  const rows: { label: string; text: string; attention?: boolean }[] = [{ label: "Kind", text: c.class }];
+  for (const x of Array.isArray(c.criteria) ? c.criteria : []) rows.push({ label: "Done means", text: String(x?.check || x?.id || "") });
+  const census = Array.isArray(c.census) ? c.census.filter((n: unknown) => typeof n === "string") : [];
+  if (census.length) rows.push({ label: "Covers", text: `everything in ${census.join(", ")}` });
+  for (const s of Array.isArray(c.signed_off) ? c.signed_off : []) rows.push({ label: String(s?.role), text: s?.pass === true ? "passed it" : "blocked it", attention: s?.pass !== true });
+  return rows;
+}
+
 /// What an environment's newest deployment record says (D93), in the machine's terms: never more
 /// than the record. No record, or one with no probes, says 05 cannot tell what runs there.
 export function deployWords(env?: { deployed?: { confirmed?: unknown; probes?: unknown; action?: unknown } | null } | null): string {

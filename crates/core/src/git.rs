@@ -435,6 +435,13 @@ pub fn list_refs(top: &Path, patterns: &[&str]) -> Vec<String> {
     text(top, &args).map(|t| t.lines().map(str::to_string).collect()).unwrap_or_default()
 }
 
+/// Every file of a commit or tree.
+pub fn files(top: &Path, rev: &str) -> Result<Vec<String>> {
+    check_rev(rev)?;
+    let raw = run(top, &["ls-tree", "-r", "--name-only", "-z", rev])?;
+    Ok(raw.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).to_string()).collect())
+}
+
 /// Files under a directory in a commit or tree, as full paths.
 pub fn ls_dir(top: &Path, rev: &str, dir: &str) -> Vec<String> {
     run(top, &["ls-tree", "-r", "--name-only", "-z", rev, "--", &format!("{dir}/")])

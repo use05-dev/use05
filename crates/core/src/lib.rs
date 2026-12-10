@@ -6,7 +6,9 @@
 pub mod asked;
 pub mod branches;
 pub mod brief;
+pub mod census;
 pub mod claims;
+pub mod contract;
 pub mod discard;
 pub mod error;
 pub mod evidence;
@@ -24,13 +26,16 @@ pub mod overlap;
 pub mod policy;
 pub mod promote;
 pub mod repos;
+pub mod rules;
 pub mod risk;
 pub mod session;
 pub mod setup;
+pub mod shrink;
 pub mod store;
 pub mod task;
 pub mod time;
 pub mod tty;
 pub mod weakening;
+pub mod work;
 
 pub use error::{Error, Result};

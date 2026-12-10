@@ -3116,13 +3116,14 @@ dependencies = [
 
 [[package]]
 name = "use05"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "base64 0.22.1",
  "clap",
  "hex",
  "libc",
  "p256",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
@@ -3137,7 +3138,7 @@ dependencies = [
 
 [[package]]
 name = "use05-cloud"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3162,7 +3163,7 @@ dependencies = [
 
 [[package]]
 name = "use05-console"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "anyhow",
  "axum",
@@ -3192,13 +3193,14 @@ dependencies = [
 
 [[package]]
 name = "use05-core"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
  "hex",
  "libc",
  "p256",
+ "regex",
  "scrypt",
  "serde",
  "serde_json",
@@ -3211,7 +3213,7 @@ dependencies = [
 
 [[package]]
 name = "use05-policy-edit"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "serde",
  "serde_json",
@@ -3222,7 +3224,7 @@ dependencies = [
 
 [[package]]
 name = "use05-policy-wasm"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "getrandom 0.2.17",
  "serde_json",
@@ -3233,7 +3235,7 @@ dependencies = [
 
 [[package]]
 name = "use05-receipt"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -3247,7 +3249,7 @@ dependencies = [
 
 [[package]]
 name = "use05-runner"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "hex",
  "libc",

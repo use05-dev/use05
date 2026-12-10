@@ -222,6 +222,32 @@ pub struct Policy {
     /// Where an agent may push (D93). Not written out while unset, so existing digests hold.
     #[serde(skip_serializing_if = "PushPolicy::is_unset")]
     pub push: PushPolicy,
+    /// The done gate and what a task under a contract is held to. Left out when unchanged, so a
+    /// policy that does not use it keeps its digest.
+    #[serde(skip_serializing_if = "DonePolicy::is_unset")]
+    pub done: DonePolicy,
+    /// Inventories of what is in scope.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub census: Vec<crate::census::CensusDef>,
+    /// Lines no change may add.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rule: Vec<crate::rules::ContentRule>,
+    /// What an agent may do.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub action: Vec<crate::rules::ActionRule>,
+    /// Skills to use, or never to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skill: Vec<crate::rules::SkillRule>,
+    #[serde(skip_serializing_if = "crate::rules::DatabasePolicy::is_unset")]
+    pub database: crate::rules::DatabasePolicy,
+    #[serde(skip_serializing_if = "GitPolicy::is_unset")]
+    pub git: GitPolicy,
+    #[serde(skip_serializing_if = "McpPolicy::is_unset")]
+    pub mcp: McpPolicy,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub source: Vec<SystemOfRecord>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub review: Vec<ReviewRule>,
 }
 
 /// A named group of people (`[[signer]]`, D92). A person is matched, ignoring case and
@@ -993,6 +1019,113 @@ fn is_plain_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('-') && !name.contains("..") && !name.chars().any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c))
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct DonePolicy {
+    /// Every task must say what class it is.
+    pub require_contract: bool,
+    /// A task under a contract (not `small`) also needs a verifier's and a reviewer's sign-off.
+    pub verify: bool,
+    /// How often an agent that stops with work open is sent back.
+    pub retries: u32,
+    /// A changed file may not grow past this many lines; 0 is no limit.
+    pub max_file_lines: u32,
+    /// A `small` task that touches more files or lines than these is held as a feature.
+    pub small_files: u32,
+    pub small_lines: u32,
+    /// A change to these files brings a change to a test.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tests_for: Vec<String>,
+    /// A changed file past this many lines is mentioned; 0 is never.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub warn_file_lines: u32,
+    /// A reviewer passes a perf or audit-fix task's analysis before source changes. Off by
+    /// default: it costs rounds.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub review_analysis: bool,
+    /// A task open longer than this says so; 0 is no budget.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub max_minutes: u32,
+}
+
+impl Default for DonePolicy {
+    fn default() -> Self {
+        DonePolicy { require_contract: false, verify: false, retries: 5, max_file_lines: 0, small_files: 3, small_lines: 60, tests_for: Vec::new(), warn_file_lines: 0, max_minutes: 0, review_analysis: false }
+    }
+}
+
+impl DonePolicy {
+    fn is_unset(&self) -> bool {
+        *self == DonePolicy::default()
+    }
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// `[git]`: how an agent names its branches and commits, and where it does not commit.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct GitPolicy {
+    /// A regular expression a working branch's name matches.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub branch: String,
+    /// A regular expression a commit's first line matches, such as Conventional Commits.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub commit: String,
+    /// Branches an agent does not commit on.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub protected: Vec<String>,
+}
+
+impl GitPolicy {
+    pub fn is_unset(&self) -> bool {
+        *self == GitPolicy::default()
+    }
+}
+
+/// `[mcp]`: connectors.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct McpPolicy {
+    /// A person is asked before a connector tool that sends, creates, changes or deletes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ask_writes: bool,
+    /// Calls a minute through `use05 mcp proxy`; 0 is no limit.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub per_minute: u32,
+}
+
+impl McpPolicy {
+    pub fn is_unset(&self) -> bool {
+        *self == McpPolicy::default()
+    }
+}
+
+/// `[[source]]`: which connector is the record for what.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct SystemOfRecord {
+    pub mcp: String,
+    pub holds: String,
+}
+
+/// `[[review]]`: a specialist whose sign-off some changes need.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct ReviewRule {
+    /// ui, perf, db, cloud or security.
+    pub role: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub when: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub classes: Vec<crate::contract::TaskClass>,
+}
+
+/// The specialists a policy may ask for.
+pub const SPECIALISTS: [&str; 5] = ["ui", "perf", "db", "cloud", "security"];
+
 /// Where an agent may push (`[push]`, D93).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields, default)]
@@ -1266,6 +1399,10 @@ fn is_false(b: &bool) -> bool {
 pub struct ApprovalPolicy {
     pub min: u32,
     pub expire_days: u32,
+    /// A person's reply in the agent session (`05 approve <code>`) approves. Weaker than a signed
+    /// approval, seen only on the machine it was given on, and never for 05's own rules.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub session: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -1311,7 +1448,7 @@ impl Default for EvidencePolicy {
 }
 impl Default for ApprovalPolicy {
     fn default() -> Self {
-        ApprovalPolicy { min: 1, expire_days: 7 }
+        ApprovalPolicy { min: 1, expire_days: 7, session: false }
     }
 }
 impl Default for RecordPolicy {
@@ -1346,6 +1483,16 @@ impl Default for Policy {
             signer: Vec::new(),
             destination: Vec::new(),
             push: PushPolicy::default(),
+            done: DonePolicy::default(),
+            census: Vec::new(),
+            rule: Vec::new(),
+            action: Vec::new(),
+            skill: Vec::new(),
+            database: Default::default(),
+            git: Default::default(),
+            mcp: Default::default(),
+            source: Vec::new(),
+            review: Vec::new(),
         }
     }
 }
@@ -1402,6 +1549,25 @@ pub struct Floor {
     /// Path owners every repository gets (D92).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub protect_owner: Vec<OwnerRule>,
+    /// The done gate and project rules every repository gets (D104). Unset ones are not written,
+    /// so signed floors keep their bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub done_require_contract: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub done_verify: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub done_max_file_lines: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rule: Vec<crate::rules::ContentRule>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub action: Vec<crate::rules::ActionRule>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skill: Vec<crate::rules::SkillRule>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub database_migrations: Vec<String>,
+    /// `false` forbids approval by a reply in the session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approvals_session: Option<bool>,
 }
 
 impl Floor {
@@ -1489,6 +1655,19 @@ impl Policy {
             }
         };
         add(&mut self.protect.locked, &floor.protect_locked);
+        add(&mut self.database.migrations, &floor.database_migrations);
+        self.done.require_contract |= floor.done_require_contract == Some(true);
+        self.done.verify |= floor.done_verify == Some(true);
+        if let Some(max) = floor.done_max_file_lines.filter(|m| *m > 0) {
+            self.done.max_file_lines = if self.done.max_file_lines == 0 { max } else { self.done.max_file_lines.min(max) };
+        }
+        // The organisation's rules are added beside the repository's, which cannot replace them.
+        self.rule.extend(floor.rule.iter().filter(|r| !self.rule.contains(r)).cloned().collect::<Vec<_>>());
+        self.action.extend(floor.action.iter().filter(|r| !self.action.contains(r)).cloned().collect::<Vec<_>>());
+        self.skill.extend(floor.skill.iter().filter(|r| !self.skill.contains(r)).cloned().collect::<Vec<_>>());
+        if floor.approvals_session == Some(false) {
+            self.approvals.session = false;
+        }
         add(&mut self.protect.absolute, &floor.protect_absolute);
         add(&mut self.protect.append_only, &floor.protect_append_only);
         add(&mut self.protect.no_delete, &floor.protect_no_delete);
@@ -1592,6 +1771,15 @@ impl Policy {
     }
 
     pub fn validate(&self) -> Result<()> {
+        crate::rules::validate(self)?;
+        for (what, pattern) in [("git.branch", &self.git.branch), ("git.commit", &self.git.commit)] {
+            if let Err(e) = regex::Regex::new(pattern) {
+                return Err(Error::new("POLICY_INVALID", format!("{what} is not a pattern that can be read: {e}")));
+            }
+        }
+        if let Some(r) = self.review.iter().find(|r| !SPECIALISTS.contains(&r.role.as_str())) {
+            return Err(Error::new("POLICY_INVALID", format!("a [[review]] role is one of {}, not {:?}", SPECIALISTS.join(", "), r.role)));
+        }
         let mut seen = Vec::new();
         for check in &self.check {
             if check.name.is_empty() || check.run.is_empty() {

@@ -16,6 +16,11 @@ pub struct Args {
     pub check: Vec<String>,
     pub no_new_deps: bool,
     pub card: Option<PathBuf>,
+    /// The task's class: with it, the card is a contract.
+    pub class: Option<String>,
+    pub census: Vec<String>,
+    pub criterion: Vec<String>,
+    pub analysis: Option<String>,
     /// A hotfix of this environment (D93): start from its branch on origin, land there.
     pub hotfix: Option<String>,
     pub session: Option<String>,
@@ -155,6 +160,15 @@ pub fn run(args: Args) -> Report {
         Err(e) => return Report::from_core("start", e),
     };
 
+    let class = match args.class.as_deref().map(|w| use05_core::contract::TaskClass::parse(w).ok_or(w)) {
+        Some(Err(word)) => {
+            let known = use05_core::contract::TaskClass::ALL.map(|(w, _)| w).join(", ");
+            return Report::error("start", "CLASS_UNKNOWN", format!("there is no task class {word:?}"), Some(format!("one of: {known}")), 6);
+        }
+        Some(Ok(c)) => Some(c),
+        None => None,
+    };
+
     let card = if let Some(path) = &args.card {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
@@ -169,7 +183,7 @@ pub fn run(args: Args) -> Report {
             }
             Err(e) => return Report::from_core("start", e),
         }
-    } else if !args.scope.is_empty() || !args.exclude.is_empty() || !args.check.is_empty() || args.goal.is_some() || args.no_new_deps {
+    } else if !args.scope.is_empty() || !args.exclude.is_empty() || !args.check.is_empty() || args.goal.is_some() || args.no_new_deps || class.is_some() || !args.census.is_empty() || !args.criterion.is_empty() || args.analysis.is_some() {
         Some(IntentCard {
             title: args.title.clone(),
             goal: args.goal.clone().unwrap_or_default(),
@@ -181,6 +195,41 @@ pub fn run(args: Args) -> Report {
     } else {
         None
     };
+
+    // The flags add to a card read from a file too.
+    if let Some(path) = args.analysis.as_deref() {
+        let inside = !path.starts_with('/') && !path.split('/').any(|p| p == "..") && (path.ends_with(".md") || path.ends_with(".txt"));
+        if !inside {
+            return Report::error("start", "ANALYSIS_PATH", "the analysis is a .md or .txt file inside the repository".into(), None, 6);
+        }
+    }
+    let card = card.map(|mut c| {
+        c.class = class.or(c.class);
+        for command in &args.criterion {
+            let run = vec!["sh".to_string(), "-c".to_string(), command.clone()];
+            if !c.criteria.iter().any(|x| x.run == run) {
+                let n = c.criteria.len() + 1;
+                c.criteria.push(use05_core::contract::Criterion { id: format!("A{n}"), check: command.clone(), run, ..Default::default() });
+            }
+        }
+        if let Some(path) = &args.analysis {
+            c.analysis = path.clone();
+        }
+        // Writing the analysis is part of the plan.
+        if !c.analysis.is_empty() && c.has_scope() && !c.scope.include.contains(&c.analysis) {
+            c.scope.include.push(c.analysis.clone());
+        }
+        c.census.extend(args.census.iter().filter(|n| !c.census.contains(n)).cloned().collect::<Vec<_>>());
+        c
+    });
+    if let Some(card) = &card {
+        for name in &card.census {
+            if !ctx.policy.census.iter().any(|d| &d.name == name) {
+                let known = ctx.policy.census.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ");
+                return Report::error("start", "CENSUS_UNDEFINED", format!("the policy defines no census named {name:?}"), Some(if known.is_empty() { "define [[census]] in the policy first".into() } else { format!("defined: {known}") }), 6);
+            }
+        }
+    }
 
     // Acceptance checks must exist in the policy, or the card promises something nobody can run.
     if let Some(card) = &card {
@@ -212,12 +261,21 @@ pub fn run(args: Args) -> Report {
         None => Ok(None),
     };
 
+    // Said at the start, not when the work is finished.
+    let owed = card.as_ref().filter(|c| c.criteria.is_empty()).and_then(|c| c.class).filter(|c| c.needs_criteria());
+    let owed = owed.map(|class| {
+        let before = if class.needs_baseline() { ", and prove it fails before you change anything" } else { "" };
+        format!("A {} task needs --criterion \"<command that passes only when it is done>\": declare it now{before}.", class.word())
+    });
+
+    let wants_baseline = card.as_ref().is_some_and(|c| !c.census.is_empty());
     if let Some((agent, session)) = hooked_session(ctx.top()) {
         let begun = match begin() {
             Ok(b) => b,
             Err(r) => return r,
         };
         let mut report = leave_in_inbox("start", ctx.top(), agent, session, inbox::Entry::Start { title: args.title.clone(), card, hotfix: begun.as_ref().map(|b| b.env.name.clone()) }, args.title.trim());
+        report.notes.extend(owed.clone());
         if let Some(b) = &begun {
             if report.exit != 0 {
                 b.undo(ctx.top());
@@ -259,6 +317,11 @@ pub fn run(args: Args) -> Report {
             return Report::from_core("start", e);
         }
     };
+    if wants_baseline {
+        if let Ok(seen) = Ctx::open(ctx.top(), Some(&task.id)) {
+            seen.record_baseline();
+        }
+    }
     let _ = use05_core::log::append(&ctx.store.state_dir(), &task.id, json!({ "event": "start", "title": task.title, "author": task.author }));
     let mut task = task;
     task.owner = use05_core::task::local_owner(ctx.top());
@@ -299,7 +362,7 @@ pub fn run(args: Args) -> Report {
 
     let next = if begun.is_some() {
         "do the work, then: use05 finish; a person approves it (use05 approve --outcome); then: use05 land --push"
-    } else if risk == Risk::High && card.is_some() {
+    } else if ctx.policy.intent.mode == IntentMode::Always && risk == Risk::High && card.is_some() {
         "this reaches a protected area. Ask a person to approve the intent first: use05 approve --intent"
     } else {
         "do the work, then: use05 prove   and   use05 brief"

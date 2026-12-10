@@ -1,5 +1,7 @@
 pub mod approve;
 pub mod brief;
+pub mod capability;
+pub mod census;
 pub mod ci_env;
 pub mod deploy;
 pub mod destination;
@@ -13,10 +15,17 @@ pub mod land;
 pub mod policy;
 pub mod promote;
 pub mod prove;
+pub mod review;
+pub mod roles;
+pub mod scan;
 pub mod setup;
+pub mod setup_extras;
 pub mod signoff;
 pub mod start;
+pub mod stats;
 pub mod status;
+pub mod team;
+pub mod work;
 pub mod verify;
 
 /// After a receipt is stored: push its branch if the person asked, and say what happened. A failed

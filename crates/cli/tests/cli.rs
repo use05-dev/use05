@@ -76,6 +76,8 @@ impl Sandbox {
             .env("USE05_HOME", self.home.path())
             // The Secure Enclave is this Mac's, not the sandbox's: tests use the passphrase key.
             .env("USE05_NO_TOUCH_ID", "1")
+            // No test starts a real coding agent.
+            .env("USE05_NO_SCAN", "1")
             .env("LANG", "C.UTF-8")
             .env("COLUMNS", "100")
             .env("GIT_AUTHOR_NAME", "t")
@@ -904,17 +906,17 @@ fn agent_hooks_refuse_locked_and_append_only_edits_deletions_and_reads_of_no_rea
 #[test]
 fn claude_code_hooks_see_reads_so_no_read_can_hold() {
     let s = Sandbox::with_agent_hooks();
-    let settings = fs::read_to_string(s.path(".claude/settings.local.json")).unwrap();
+    let settings = fs::read_to_string(s.path(".claude/settings.json")).unwrap();
     assert!(settings.contains("Read|Grep|Glob"), "{settings}");
 }
 
 #[test]
 fn rerunning_init_brings_an_older_versions_agent_hooks_up_to_date() {
     let s = Sandbox::with_agent_hooks();
-    let path = s.path(".claude/settings.local.json");
+    let path = s.path(".claude/settings.json");
     // What an older use05 installed, next to another tool's hook that must be kept.
     let mut v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    v["hooks"]["PreToolUse"][0]["matcher"] = serde_json::json!("Write|Edit|MultiEdit|NotebookEdit|Bash");
+    v["hooks"]["PreToolUse"][1]["matcher"] = serde_json::json!("Write|Edit|MultiEdit|NotebookEdit|Bash");
     v["hooks"]["PreToolUse"].as_array_mut().unwrap().push(serde_json::json!({ "matcher": "Bash", "hooks": [{ "type": "command", "command": "other-tool check" }] }));
     fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
 
@@ -922,8 +924,8 @@ fn rerunning_init_brings_an_older_versions_agent_hooks_up_to_date() {
     let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
     let ours: Vec<&Value> = pre.iter().filter(|g| g.to_string().contains("use05 hook")).collect();
-    assert_eq!(ours.len(), 1, "one 05 group, not two: {pre:?}");
-    assert!(ours[0]["matcher"].as_str().unwrap().contains("Read|Grep|Glob"), "{pre:?}");
+    assert_eq!(ours.len(), 2, "the install check and the hook, once each: {pre:?}");
+    assert!(ours[1]["matcher"].as_str().unwrap().contains("Read|Grep|Glob"), "{pre:?}");
     assert!(pre.iter().any(|g| g.to_string().contains("other-tool check")), "another tool's hook is kept: {pre:?}");
     // Subagents are briefed and logged too, in Claude Code and in Codex: one 05 group each.
     let codex: Value = serde_json::from_str(&fs::read_to_string(s.path(".codex/hooks.json")).unwrap()).unwrap();
@@ -1357,6 +1359,48 @@ fn codex_hooks_read_apply_patch_edits_and_deny_where_claude_would_ask() {
 }
 
 #[test]
+fn a_patch_sent_as_a_command_is_held_to_the_path_rules() {
+    let s = Sandbox::initialised();
+    let policy = fs::read_to_string(s.path(".05/policy.toml")).unwrap();
+    s.write(".05/policy.toml", &policy.replacen("[protect]\n", "[protect]\nlocked = [\"LICENSE\"]\n", 1));
+    s.write("LICENSE", "terms\n");
+    s.commit_all("lock the licence");
+    let patch = "*** Begin Patch\n*** Update File: LICENSE\n@@\n-terms\n+fn f() -> u8\n*** End Patch\n";
+    let payload = serde_json::json!({ "session_id": "codex-lock", "cwd": s.dir.path(), "hook_event_name": "PreToolUse", "tool_name": "apply_patch", "tool_input": { "command": patch } }).to_string();
+    let out = s.run_with_stdin(&["hook", "codex", "PreToolUse"], &payload);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("not JSON ({e}): {}", text(&out)));
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny", "{v}");
+    assert!(v.to_string().contains("locked"), "{v}");
+}
+
+#[test]
+fn an_agent_may_edit_a_protected_file_and_the_finished_change_waits() {
+    let s = Sandbox::initialised();
+    let policy = fs::read_to_string(s.path(".05/policy.toml")).unwrap();
+    let protecting = policy.replacen("\npaths = []", "\npaths = [\"infra/**\"]", 1);
+    assert_ne!(protecting, policy, "the new policy protects nothing yet:\n{policy}");
+    s.write(".05/policy.toml", &protecting);
+    fs::create_dir_all(s.path("infra")).unwrap();
+    s.commit_all("protect infra");
+    let edit = |session: &str| {
+        let out = hook(&s, session, "PreToolUse", "Edit", "infra/a.tf");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        v["hookSpecificOutput"]["permissionDecision"].as_str().map(str::to_string)
+    };
+    assert_eq!(edit("sess-edit0001"), None, "the edit is not held back");
+    s.write("infra/a.tf", "resource {}\n");
+    s.git(&["add", "-A"]);
+    let brief = json(&s.run(&["brief", "--json"]));
+    assert!(brief.to_string().contains("approval_required") && brief.to_string().contains("PROTECTED_PATH"), "{brief}");
+
+    let always = protecting.replacen("mode = \"inferred\"", "mode = \"always\"", 1);
+    assert_ne!(always, protecting);
+    s.write(".05/policy.toml", &always);
+    s.commit_all("plans are approved here");
+    assert_eq!(edit("sess-edit0002").as_deref(), Some("deny"), "mode always still holds the edit");
+}
+
+#[test]
 fn a_protected_file_is_still_protected_when_the_agent_reports_its_path_through_a_symlink() {
     let s = Sandbox::initialised();
     let link = s.home.path().join("project-link");
@@ -1404,24 +1448,51 @@ fn on_a_terminal_with(s: &Sandbox, args: &[&str], lines: &[&str], envs: &[(&str,
     drop(slave);
     let mut writer = std::fs::File::from(master.try_clone().unwrap());
     let mut reader = std::fs::File::from(master);
+    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let shown = output.clone();
     let reader_thread = std::thread::spawn(move || {
-        let mut out = Vec::new();
         let mut buf = [0u8; 4096];
         while let Ok(n) = reader.read(&mut buf) {
             if n == 0 {
                 break;
             }
-            out.extend_from_slice(&buf[..n]);
+            shown.lock().unwrap().extend_from_slice(&buf[..n]);
         }
-        String::from_utf8_lossy(&out).into_owned()
     });
+    let mut answered = 0;
     for line in lines {
-        std::thread::sleep(std::time::Duration::from_millis(700));
-        writer.write_all(format!("{line}\n").as_bytes()).unwrap();
+        // Type only once there is a new prompt to answer: output that does not end a line, reads as
+        // a question and has stopped growing. A fixed pause typed ahead of the prompt on a busy
+        // machine.
+        // A push's refs and the end of that input are read before anything is asked.
+        let unasked = line.starts_with("refs/") || *line == "\x04";
+        if unasked {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+        }
+        let started = std::time::Instant::now();
+        let (mut seen, mut since) = (0, std::time::Instant::now());
+        while !unasked && started.elapsed() < std::time::Duration::from_secs(30) && child.try_wait().unwrap().is_none() {
+            let (len, asking) = {
+                let out = output.lock().unwrap();
+                let tail = plain(&String::from_utf8_lossy(&out[out.len().saturating_sub(200)..]));
+                (out.len(), out.last().is_some_and(|b| *b != b'\n') && tail.trim_end().ends_with([':', '?', ']', '>']))
+            };
+            if len != seen {
+                (seen, since) = (len, std::time::Instant::now());
+            } else if len > answered && asking && since.elapsed() >= std::time::Duration::from_millis(300) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        answered = output.lock().unwrap().len();
+        // End of input (Ctrl-D) goes alone: a newline after it would answer the next question.
+        let typed = if *line == "\x04" { line.to_string() } else { format!("{line}\n") };
+        writer.write_all(typed.as_bytes()).unwrap();
     }
     let status = child.wait().unwrap();
     drop(writer);
-    let screen = reader_thread.join().unwrap();
+    reader_thread.join().unwrap();
+    let screen = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
     (status.code().unwrap_or(-1), screen)
 }
 
@@ -1469,12 +1540,12 @@ fn init_lets_the_agent_run_the_safe_commands_but_never_approve_and_uninstall_rem
     fs::create_dir_all(s.home.path().join(".claude")).unwrap();
     // The person already had their own settings; they must survive.
     fs::create_dir_all(s.path(".claude")).unwrap();
-    s.write(".claude/settings.local.json", "{\n  \"permissions\": { \"allow\": [\"Bash(ls)\"] },\n  \"model\": \"sonnet\"\n}\n");
+    s.write(".claude/settings.json", "{\n  \"permissions\": { \"allow\": [\"Bash(ls)\"] },\n  \"model\": \"sonnet\"\n}\n");
     s.commit_all("first");
-    let before = fs::read_to_string(s.path(".claude/settings.local.json")).unwrap();
+    let before = fs::read_to_string(s.path(".claude/settings.json")).unwrap();
     let init = s.run(&["init"]);
     assert_eq!(code(&init), 0, "{}", text(&init));
-    let settings: Value = serde_json::from_str(&fs::read_to_string(s.path(".claude/settings.local.json")).unwrap()).unwrap();
+    let settings: Value = serde_json::from_str(&fs::read_to_string(s.path(".claude/settings.json")).unwrap()).unwrap();
     let allow: Vec<&str> = settings["permissions"]["allow"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     for ok in ["Bash(ls)", "Bash(use05 prove)", "Bash(use05 prove *)", "Bash(use05 start *)", "Bash(use05 finish *)", "Bash(use05 brief)"] {
         assert!(allow.contains(&ok), "{ok} missing from {allow:?}");
@@ -1485,11 +1556,11 @@ fn init_lets_the_agent_run_the_safe_commands_but_never_approve_and_uninstall_rem
     assert_eq!(settings["model"], "sonnet");
 
     assert_eq!(code(&s.run(&["init"])), 0);
-    let again: Value = serde_json::from_str(&fs::read_to_string(s.path(".claude/settings.local.json")).unwrap()).unwrap();
+    let again: Value = serde_json::from_str(&fs::read_to_string(s.path(".claude/settings.json")).unwrap()).unwrap();
     assert_eq!(again, settings, "init twice changes nothing");
 
     assert_eq!(code(&s.run(&["uninstall"])), 0);
-    let restored: Value = serde_json::from_str(&fs::read_to_string(s.path(".claude/settings.local.json")).unwrap()).unwrap();
+    let restored: Value = serde_json::from_str(&fs::read_to_string(s.path(".claude/settings.json")).unwrap()).unwrap();
     assert_eq!(restored, serde_json::from_str::<Value>(&before).unwrap(), "uninstall leaves the person's own settings exactly as they were");
 }
 
@@ -1907,7 +1978,7 @@ fn the_stop_hook_proves_missing_checks_that_fit_its_budget_and_skips_unknown_one
 }
 
 #[test]
-fn a_failed_check_at_stop_asks_claude_to_continue_once_and_codex_only_records_it() {
+fn a_failed_check_at_stop_asks_the_agent_to_continue_once() {
     let s = Sandbox::with_agent_hooks();
     assert_eq!(code(&s.run(&["prove", "test"])), 0);
     for session in ["s1", "s2", "s3"] {
@@ -1921,7 +1992,8 @@ fn a_failed_check_at_stop_asks_claude_to_continue_once_and_codex_only_records_it
     assert!(no_block(&stop(&s, "claude-code", "s2", true)), "the loop guard: never twice");
     s.write("main.rs", "fn main() { 4; }\n"); // a new tree, not yet proved
     let codex = s.run_with_stdin(&["hook", "codex", "Stop"], &serde_json::json!({ "session_id": "s3", "cwd": s.dir.path(), "hook_event_name": "Stop" }).to_string());
-    assert!(codex.stdout.is_empty(), "{}", text(&codex));
+    // Codex continues on the same answer.
+    assert!(text(&codex).contains("\"block\""), "{}", text(&codex));
     let log = log_text(&s, "s3");
     assert!(log.contains("proved_at_stop") && log.contains("\"failed\":[\"test\"]"), "{log}");
 }
@@ -2799,7 +2871,7 @@ fn every_refusal_in_the_log_says_why() {
         .filter(|e| e["event"] == "tool" && (e["decision"] == "deny" || e["decision"] == "ask"))
         .map(|e| e["why"].as_str().unwrap_or("(none)").to_string())
         .collect();
-    assert_eq!(whys, ["risky command", "do not read", "protected path", "outside scope"]);
+    assert_eq!(whys, ["force push", "do not read", "protected path", "outside scope"]);
 }
 
 fn subagent_hook(s: &Sandbox, event: &str, extra: Value) -> Output {
@@ -2868,7 +2940,7 @@ fn the_brief_digests_the_session() {
     let id = find_task(&s, "sess-dig0001");
     let brief = s.run(&["brief", "--task", &id]);
     let out = text(&brief);
-    assert!(out.contains("Session") && out.contains("refused 1: risky command 1") && out.contains("subagents 1: Explore 1"), "{out}");
+    assert!(out.contains("Session") && out.contains("refused 1: force push 1") && out.contains("subagents 1: Explore 1"), "{out}");
     assert!(out.contains("under a minute") && !out.contains("0 min"), "{out}");
     // Work done through the shell has no paths in the log, so "0 files touched" would mislead.
     assert!(!out.contains("0 files touched"), "{out}");
@@ -2922,8 +2994,8 @@ fn a_project_level_npm_install_writes_hooks_that_find_it() {
     let init = local(s.path("node_modules/.bin/use05").to_str().unwrap(), &["init"]).stdin(Stdio::null()).output().unwrap();
     assert_eq!(code(&init), 0, "{}", text(&init));
 
-    let settings: Value = serde_json::from_str(&fs::read_to_string(s.path(".claude/settings.local.json")).unwrap()).unwrap();
-    let command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap().to_string();
+    let settings: Value = serde_json::from_str(&fs::read_to_string(s.path(".claude/settings.json")).unwrap()).unwrap();
+    let command = settings["hooks"]["PreToolUse"][1]["hooks"][0]["command"].as_str().unwrap().to_string();
     assert!(command.contains("node_modules/.bin") && command.contains("use05 hook claude-code PreToolUse"), "{command}");
     // The hook, run the way the agent runs it, finds the project's copy and refuses a force push.
     let payload = serde_json::json!({ "session_id": "sess-npm0001", "cwd": s.dir.path(), "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": { "command": "git push --force origin main" } }).to_string();
@@ -3437,6 +3509,7 @@ fn a_require_rule_is_told_at_start_and_the_agent_is_asked_to_finish_it_at_stop()
     s.write("src/api.rs", "pub fn api() {}\n");
     s.write("docs/api.md", "# API\n");
     set_policy(&s, "[[require]]\nwhen = [\"src/**\"]\nalso = [\"docs/**\"]\nwhy = \"the API docs\"\n");
+    signed_approvals_only(&s);
 
     let context = context_of(&start_session(&s, "docs"));
     assert!(context.contains("When you change src/**, also update docs/** (the API docs)"), "{context}");
@@ -3552,6 +3625,7 @@ fn the_stop_reminder_sees_unstaged_updates_and_still_comes_after_a_failed_check(
     s.write("src/api.rs", "pub fn api() {}\n");
     s.write("docs/api.md", "# API\n");
     set_policy(&s, "[[require]]\nwhen = [\"src/**\"]\nalso = [\"docs/**\"]\n");
+    signed_approvals_only(&s);
     start_session(&s, "stops");
     let stop = |looping: bool| {
         let payload = serde_json::json!({ "session_id": "stops", "cwd": s.dir.path(), "hook_event_name": "Stop", "stop_hook_active": looping }).to_string();
@@ -4423,12 +4497,14 @@ fn claude_code_cloud_sessions_install_05_and_report_only_in_the_cloud() {
     assert_eq!(code(&init), 0, "{}", text(&init));
     assert!(!s.path(".claude/settings.local.json").exists(), "the hooks are in the file that is committed");
     let settings: Value = serde_json::from_str(&fs::read_to_string(s.path(".claude/settings.json")).unwrap()).unwrap();
-    let first = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"].as_str().unwrap().to_string();
-    assert!(first.starts_with("[ \"$CLAUDE_CODE_REMOTE\" = true ] || exit 0;"), "{first}");
-    assert!(first.contains(&format!("@use05/cli@{}", env!("CARGO_PKG_VERSION"))) && first.contains("use05-cloud session --background"), "{first}");
-    // On your own machine it does nothing, and says nothing.
-    let out = Command::new("/bin/sh").arg("-c").arg(&first).env_remove("CLAUDE_CODE_REMOTE").output().unwrap();
-    assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+    // Agent hooks run side by side, so installing, reporting and 05's start are one command.
+    let ours = settings["hooks"]["SessionStart"][0]["hooks"].as_array().unwrap();
+    assert_eq!(ours.len(), 1, "{ours:?}");
+    let first = ours[0]["command"].as_str().unwrap();
+    let at = |part: &str| first.find(part).unwrap_or_else(|| panic!("no {part} in {first}"));
+    assert!(at("bootstrap.sh") < at("use05-cloud session --background") && at("use05-cloud") < at("use05 hook claude-code SessionStart"), "{first}");
+    assert!(first.contains("\"$CLAUDE_CODE_REMOTE\" = true"), "reported only in the cloud: {first}");
+    assert!(fs::read_to_string(s.path(".05/bootstrap.sh")).unwrap().contains(env!("CARGO_PKG_VERSION")));
 }
 
 #[test]
@@ -4922,7 +4998,7 @@ fn an_agent_told_05_is_too_old_is_asked_to_stop_not_to_install_it() {
     assert_eq!(agent["code"], "POLICY_NEEDS_NEWER", "{agent:#}");
     assert!(agent["next"].as_str().unwrap().starts_with("stop and ask the user to upgrade 05") && !agent["next"].as_str().unwrap().contains("curl"), "{agent:#}");
     // And AGENTS.md says it before anything is tried.
-    assert!(fs::read_to_string(s.path("AGENTS.md")).unwrap().contains("If `use05` is missing or says it is too old, stop and ask the user to install or upgrade it. Do not install it yourself."));
+    assert!(fs::read_to_string(s.path("AGENTS.md")).unwrap().contains("If `use05` is missing or too old: in a cloud container, run `sh .05/bootstrap.sh`; on a person's machine, ask them to run it (Claude Code also runs it when a session starts). Install it no other way."));
 }
 
 #[test]
@@ -5282,7 +5358,7 @@ fn a_push_that_needs_a_person_is_approved_right_there_at_the_terminal() {
     assert_eq!(no, 1, "{screen}");
     assert!(plain(&screen).contains("Approve it now?"), "{}", plain(&screen));
     // Enter, then the passphrase: approved, and the push goes on.
-    let (yes, screen) = on_a_terminal(&s, &["gate", "--git-hook", "pre-push"], &[&refs, "\x04", "correct horse"]);
+    let (yes, screen) = on_a_terminal(&s, &["gate", "--git-hook", "pre-push"], &[&refs, "\x04", "", "correct horse"]);
     assert_eq!(yes, 0, "{}", plain(&screen));
     assert!(plain(&screen).contains("05: Approved"), "{}", plain(&screen));
     assert!(plain(&screen).contains("1 file(s) changed"), "{}", plain(&screen));
@@ -5786,7 +5862,7 @@ fn a_rule_that_asks_too_often_is_a_tip_not_something_unset() {
 fn doctor_names_missing_hook_events() {
     let s = Sandbox::with_agent_hooks();
     assert!(!doctor_words(&s).contains("older 05"), "{}", doctor_words(&s));
-    for file in [".claude/settings.local.json", ".codex/hooks.json"] {
+    for file in [".claude/settings.json", ".codex/hooks.json"] {
         let old = fs::read_to_string(s.path(file)).unwrap();
         assert!(old.contains("SubagentStart"), "{file}");
         fs::write(s.path(file), old.replace(" SubagentStart", " Something").replace(" SubagentStop", " SomethingElse")).unwrap();
@@ -8355,4 +8431,1027 @@ fn approving_a_hotfix_says_it_lands_straight_on_its_environment() {
     assert!(said.contains("This approval lands the hotfix straight on prod"), "the prompt says it: {said}");
     let j = json(&s.run_with_stdin(&["approve", "--outcome", "--tree", "HEAD", "--passphrase-stdin", "--json"], "correct horse\n"));
     assert!(j["message"].as_str().unwrap().contains("a hotfix this approval lands straight on prod"), "the headline says it: {j:#}");
+}
+
+// ----------------------------------------------------------------------------- contracts and the done gate
+
+/// What the Stop hook answers for this session.
+fn stop_answer(s: &Sandbox, session: &str) -> Value {
+    let payload = serde_json::json!({ "session_id": session, "cwd": s.dir.path(), "hook_event_name": "Stop", "stop_hook_active": false }).to_string();
+    let out = s.run_with_stdin(&["hook", "claude-code", "Stop"], &payload);
+    serde_json::from_slice(&out.stdout).unwrap_or(Value::Null)
+}
+
+/// Run every `use05 prove` the done gate asked for.
+fn prove_as_asked(s: &Sandbox, reason: &str) {
+    for line in reason.lines().filter_map(|l| l.split_once("Fix: ").map(|(_, f)| f.trim())).filter(|f| f.starts_with("use05 prove")) {
+        let words: Vec<String> = line.trim_start_matches("use05 ").split_whitespace().map(|w| w.trim_matches('\'').to_string()).collect();
+        s.run(&words.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn an_agent_under_a_contract_is_sent_back_with_what_is_missing_until_it_is_done() {
+    let s = Sandbox::with_agent_hooks();
+    s.write("notes.js", "broken\n");
+    s.commit_all("a defect");
+    let card = s.home.path().join("card.toml");
+    fs::write(&card, "class = \"bugfix\"\n\n[[criteria]]\nid = \"A1\"\ncheck = \"it says fixed\"\nrun = [\"grep\", \"-q\", \"fixed\", \"notes.js\"]\n").unwrap();
+    let started = s.run_env(&["start", "Fix it", "--card", card.to_str().unwrap()], &[("CLAUDE_CODE_SESSION_ID", "sess-done0001")]);
+    assert_eq!(code(&started), 0, "{}", text(&started));
+    hook(&s, "sess-done0001", "PostToolUse", "Bash", "notes.js");
+    s.write("notes.js", "fixed\n// TODO: tidy\n");
+    s.git(&["add", "-A"]);
+
+    let held = stop_answer(&s, "sess-done0001");
+    assert_eq!(held["decision"], "block", "{held}");
+    let why = held["reason"].as_str().unwrap();
+    for needed in ["BASELINE_UNPROVEN", "use05 prove --tree", "SHRINK_TODO", "notes.js:2"] {
+        assert!(why.contains(needed), "{needed}: {why}");
+    }
+
+    s.write("notes.js", "fixed\n");
+    s.git(&["add", "-A"]);
+    let again = stop_answer(&s, "sess-done0001");
+    prove_as_asked(&s, again["reason"].as_str().unwrap());
+    let done = stop_answer(&s, "sess-done0001");
+    assert_ne!(done["decision"], "block", "{done}");
+}
+
+#[test]
+fn a_stuck_agent_is_let_go_after_the_retries_and_told_what_is_still_open() {
+    let s = Sandbox::initialised();
+    let policy = fs::read_to_string(s.path(".05/policy.toml")).unwrap();
+    s.write(".05/policy.toml", &(policy + "\n[done]\nrequire_contract = true\nretries = 2\n"));
+    s.commit_all("done gate");
+    hook(&s, "sess-stuck001", "PreToolUse", "Edit", "a.txt");
+    s.write("a.txt", "x\n");
+    s.git(&["add", "-A"]);
+    for _ in 0..2 {
+        assert_eq!(stop_answer(&s, "sess-stuck001")["decision"], "block");
+    }
+    let let_go = stop_answer(&s, "sess-stuck001");
+    assert_ne!(let_go["decision"], "block", "{let_go}");
+    assert!(let_go["systemMessage"].as_str().unwrap_or_default().contains("CONTRACT_REQUIRED"), "{let_go}");
+}
+
+#[test]
+fn a_census_lists_what_is_in_scope_and_each_item_is_done_or_exempt() {
+    let s = Sandbox::initialised();
+    let policy = fs::read_to_string(s.path(".05/policy.toml")).unwrap();
+    s.write(".05/policy.toml", &(policy + "\n[[census]]\nname = \"screens\"\nfiles = [\"screens/**\"]\n"));
+    fs::create_dir_all(s.path("screens")).unwrap();
+    s.write("screens/a.txt", "a\n");
+    s.write("screens/b.txt", "b\n");
+    s.commit_all("two screens");
+    let unknown = s.run(&["start", "Tidy", "--class", "audit-fix", "--census", "pages"]);
+    assert!(text(&unknown).contains("screens"), "an unknown census names the ones there are: {}", text(&unknown));
+    assert_ne!(code(&s.run(&["start", "Tidy", "--class", "chore"])), 0);
+
+    assert_eq!(code(&s.run(&["start", "Tidy the screens", "--class", "audit-fix", "--census", "screens"])), 0);
+    s.write("screens/a.txt", "A\n");
+    s.git(&["add", "-A"]);
+    let brief = text(&s.run(&["brief", "--json"]));
+    assert!(brief.contains("LEDGER_OPEN"), "{brief}");
+    let listed = text(&s.run(&["census"]));
+    assert!(listed.contains("screens/a.txt") && listed.contains("open"), "{listed}");
+
+    assert_ne!(code(&s.run(&["census", "done", "screens", "screens/a.txt", "--by", "nothing"])), 0, "done names a real check");
+    assert_eq!(code(&s.run(&["census", "done", "screens", "screens/a.txt", "--by", "test"])), 0);
+    assert_eq!(code(&s.run(&["census", "exempt", "screens", "screens/b.txt", "--reason", "generated"])), 0);
+    let brief = text(&s.run(&["brief", "--json"]));
+    assert!(!brief.contains("LEDGER_OPEN") && brief.contains("LEDGER_EXEMPT"), "{brief}");
+}
+
+#[test]
+fn the_done_gate_does_not_hold_a_question_or_a_session_that_changed_nothing_and_resets_with_a_new_request() {
+    let s = Sandbox::initialised();
+    let rules = fs::read_to_string(s.path(&policy_path())).unwrap();
+    s.write(&policy_path(), &(rules + "\n[done]\nrequire_contract = true\nretries = 1\n"));
+    s.commit_all("done gate");
+    hook(&s, "sess-ask00001", "PreToolUse", "Edit", "a.js");
+    assert_ne!(stop_answer(&s, "sess-ask00001")["decision"], "block", "nothing was changed yet");
+    s.write("a.js", "x\n");
+    let say = |event: &str, extra: (&str, &str)| {
+        let mut payload = serde_json::json!({ "session_id": "sess-ask00001", "cwd": s.dir.path(), "hook_event_name": event, "stop_hook_active": false });
+        payload[extra.0] = extra.1.into();
+        let out = s.run_with_stdin(&["hook", "claude-code", event], &payload.to_string());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap_or(Value::Null)
+    };
+    assert_ne!(say("Stop", ("last_assistant_message", "Should this be A or B?"))["decision"], "block", "a question is not a claim of done");
+    assert_eq!(stop_answer(&s, "sess-ask00001")["decision"], "block");
+    assert_ne!(stop_answer(&s, "sess-ask00001")["decision"], "block", "the retries are used up");
+    say("UserPromptSubmit", ("prompt", "now do B"));
+    assert_eq!(stop_answer(&s, "sess-ask00001")["decision"], "block", "a new request is gated again");
+}
+
+#[test]
+fn a_file_the_agent_edited_and_did_not_stage_is_not_passed_over() {
+    let s = Sandbox::initialised();
+    let rules = fs::read_to_string(s.path(&policy_path())).unwrap();
+    s.write(&policy_path(), &(rules + "\n[done]\nrequire_contract = true\n"));
+    s.commit_all("done gate");
+    s.write("a.js", "x\n");
+    s.git(&["add", "-A"]);
+    s.write("left.js", "y\n");
+    hook(&s, "sess-unst0001", "PreToolUse", "Edit", "left.js");
+    let why = stop_answer(&s, "sess-unst0001")["reason"].as_str().unwrap_or_default().to_string();
+    assert!(why.contains("UNSTAGED_WORK") && why.contains("left.js"), "{why}");
+}
+
+#[test]
+fn a_scanner_item_cannot_be_marked_done_by_hand() {
+    let s = Sandbox::initialised();
+    let rules = fs::read_to_string(s.path(&policy_path())).unwrap();
+    s.write(&policy_path(), &(rules + "\n[[census]]\nname = \"bad\"\nrun = [\"echo\", \"one\"]\nfindings = true\n"));
+    s.commit_all("a scanner");
+    assert_eq!(code(&s.run(&["start", "Fix", "--class", "audit-fix", "--census", "bad"])), 0);
+    let marked = s.run(&["census", "done", "bad", "one", "--by", "test"]);
+    assert_ne!(code(&marked), 0, "{}", text(&marked));
+    assert!(text(&marked).contains("scanner"), "{}", text(&marked));
+}
+
+fn policy_path() -> String {
+    format!(".{}/policy.toml", "05")
+}
+
+// ----------------------------------------------------------------------------- roles and sign-off
+
+/// A sandbox whose policy asks for sign-offs, with a feature task declared and a change staged.
+fn awaiting_sign_off(session: &str) -> Sandbox {
+    let s = Sandbox::with_agent_hooks();
+    let rules = fs::read_to_string(s.path(&policy_path())).unwrap();
+    s.write(&policy_path(), &(rules + "\n[done]\nverify = true\n"));
+    fs::create_dir_all(s.path(".claude/agents")).unwrap();
+    for role in ["verifier", "reviewer"] {
+        s.write(&format!(".claude/agents/05-{role}.md"), "the checking subagent\n");
+    }
+    s.commit_all("sign-offs");
+    let card = s.home.path().join("card.toml");
+    fs::write(&card, "class = \"refactor\"\n").unwrap();
+    s.run_env(&["start", "Tidy", "--card", card.to_str().unwrap()], &[("CLAUDE_CODE_SESSION_ID", session)]);
+    hook(&s, session, "PostToolUse", "Bash", "a.js");
+    s.write("a.js", "export const a = 1;\n");
+    s.git(&["add", "-A"]);
+    s
+}
+
+/// What the hooks say to a command run by `agent_type` (empty: the main agent).
+fn asked_to_run(s: &Sandbox, session: &str, agent_type: &str, tool: &str, input: Value) -> Option<String> {
+    let mut payload = serde_json::json!({ "session_id": session, "cwd": s.dir.path(), "hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": input });
+    if !agent_type.is_empty() {
+        payload["agent_type"] = agent_type.into();
+    }
+    let out = s.run_with_stdin(&["hook", "claude-code", "PreToolUse"], &payload.to_string());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    v["hookSpecificOutput"]["permissionDecision"].as_str().map(str::to_string)
+}
+
+#[test]
+fn done_needs_both_sign_offs_on_this_tree_and_a_block_holds_it() {
+    let s = awaiting_sign_off("sess-sign0001");
+    let open = |s: &Sandbox| stop_answer(s, "sess-sign0001")["reason"].as_str().unwrap_or_default().to_string();
+    let why = open(&s);
+    assert!(why.contains("REVIEW_MISSING") && why.contains("05-verifier") && why.contains("05-reviewer"), "{why}");
+
+    assert_eq!(code(&s.run(&["review", "--as", "verifier", "--pass", "--note", "ran the suite: 12 passed"])), 0);
+    assert_ne!(code(&s.run(&["review", "--as", "reviewer", "--block"])), 0, "a block cites what it saw");
+    assert_eq!(code(&s.run(&["review", "--as", "reviewer", "--block", "--note", "b.js was never converted"])), 0);
+    let why = open(&s);
+    assert!(why.contains("REVIEW_BLOCKED") && why.contains("b.js was never converted"), "{why}");
+
+    assert_eq!(code(&s.run(&["review", "--as", "reviewer", "--pass", "--note", "every file covered"])), 0);
+    assert!(!open(&s).contains("REVIEW"), "{}", open(&s));
+
+    // A sign-off is of one tree: more work needs it again.
+    s.write("a.js", "export const a = 2;\n");
+    s.git(&["add", "-A"]);
+    assert!(open(&s).contains("REVIEW_MISSING"));
+}
+
+#[test]
+fn only_the_checking_role_signs_off_and_it_does_not_edit() {
+    let s = awaiting_sign_off("sess-role0001");
+    let sign = serde_json::json!({ "command": "use05 review --as verifier --pass --note ok" });
+    assert_eq!(asked_to_run(&s, "sess-role0001", "", "Bash", sign.clone()).as_deref(), Some("deny"), "the implementer does not grade itself");
+    assert_eq!(asked_to_run(&s, "sess-role0001", "05-reviewer", "Bash", sign.clone()).as_deref(), Some("deny"));
+    assert_eq!(asked_to_run(&s, "sess-role0001", "05-verifier", "Bash", sign), None);
+    let edit = serde_json::json!({ "file_path": s.path("a.js"), "old_string": "1", "new_string": "2" });
+    assert_eq!(asked_to_run(&s, "sess-role0001", "05-verifier", "Edit", edit.clone()).as_deref(), Some("deny"));
+    assert_eq!(asked_to_run(&s, "sess-role0001", "05-test-author", "Edit", edit.clone()).as_deref(), Some("deny"));
+    let test = serde_json::json!({ "file_path": s.path("tests/a.test.js"), "content": "x" });
+    assert_eq!(asked_to_run(&s, "sess-role0001", "05-test-author", "Write", test), None);
+    assert_eq!(asked_to_run(&s, "sess-role0001", "", "Edit", edit), None);
+}
+
+#[test]
+fn init_writes_the_role_agents_where_sign_offs_are_asked_and_a_new_session_is_told_where_the_task_stands() {
+    let s = awaiting_sign_off("sess-hand0001");
+    fs::remove_dir_all(s.path(".claude/agents")).unwrap();
+    assert_eq!(code(&s.run(&["init"])), 0);
+    for role in ["planner", "test-author", "verifier", "reviewer"] {
+        let path = s.path(&format!(".claude/agents/05-{role}.md"));
+        let body = fs::read_to_string(&path).unwrap_or_else(|_| panic!("no {path:?}"));
+        assert!(body.contains(&format!("name: 05-{role}")), "{body}");
+    }
+    let payload = serde_json::json!({ "session_id": "sess-hand0001", "cwd": s.dir.path(), "hook_event_name": "SubagentStart", "agent_type": "05-verifier" }).to_string();
+    let told = context_of(&s.run_with_stdin(&["hook", "claude-code", "SubagentStart"], &payload));
+    assert!(told.contains("class refactor") && told.contains("Tidy"), "{told}");
+}
+
+// ----------------------------------------------------------------------------- project rules
+
+/// A repository whose committed policy has these settings too.
+fn with_rules(extra: &str) -> Sandbox {
+    let s = Sandbox::initialised();
+    let policy = fs::read_to_string(s.path(".05/policy.toml")).unwrap();
+    s.write(".05/policy.toml", &(policy + extra));
+    if !extra.is_empty() {
+        s.commit_all("rules");
+    }
+    s
+}
+
+/// What the gate finds for what is staged.
+fn gate_says(s: &Sandbox) -> String {
+    s.git(&["add", "-A"]);
+    text(&s.run(&["brief", "--json"]))
+}
+
+#[test]
+fn a_content_rule_refuses_a_new_line_and_lists_the_old_ones_as_a_census() {
+    let s = with_rules("\n[[rule]]\nname = \"no-raw-colour\"\nfiles = [\"src/**\"]\nexcept = [\"src/tokens.css\"]\npattern = \"#[0-9a-fA-F]{3,8}\\\\b\"\nwhy = \"use a colour token\"\n\n[[census]]\nname = \"colours\"\nrule = \"no-raw-colour\"\n");
+    fs::create_dir_all(s.path("src")).unwrap();
+    s.write("src/old.css", "a { color: #123456; }\n");
+    s.write("src/tokens.css", ":root { --ink: #000; }\n");
+    s.commit_all("before the rule is met");
+
+    s.write("src/old.css", "a { color: #123456; }\nb { margin: 0; }\n");
+    assert!(!gate_says(&s).contains("RULE_BROKEN"), "what was there before is not this change's");
+    let listed = text(&s.run(&["census"]));
+    assert!(listed.contains("src/old.css") && !listed.contains("tokens.css"), "{listed}");
+
+    s.write("src/new.css", "c { color: #fff; }\n");
+    let said = gate_says(&s);
+    assert!(said.contains("RULE_BROKEN") && said.contains("src/new.css:1") && said.contains("use a colour token"), "{said}");
+}
+
+#[test]
+fn an_edit_that_breaks_a_content_rule_is_told_at_once() {
+    let s = with_rules("\n[[rule]]\nname = \"no-console\"\nfiles = [\"**/*.js\"]\npattern = \"console\\\\.log\"\nwhy = \"use the logger\"\n");
+    s.write("a.js", "console.log(1)\n");
+    let said = text(&hook(&s, "sess-rule0001", "PostToolUse", "Write", "a.js"));
+    assert!(said.contains("use the logger") && said.contains("a.js:1"), "{said}");
+}
+
+#[test]
+fn migrations_are_added_not_edited_and_destructive_ones_need_a_person() {
+    let s = with_rules("\n[database]\nmigrations = [\"db/**\"]\nrollback = true\n");
+    fs::create_dir_all(s.path("db")).unwrap();
+    s.write("db/001.sql", "create table a (id int);\n-- rollback: drop table a;\n");
+    assert!(!gate_says(&s).contains("MIGRATION_"), "a safe new migration with its way back");
+    s.commit_all("first migration");
+
+    s.write("db/001.sql", "create table a (id bigint);\n");
+    assert!(gate_says(&s).contains("MIGRATION_EDITED"));
+    s.git(&["checkout", "-q", "HEAD", "--", "db/001.sql"]);
+
+    s.write("db/002.sql", "ALTER TABLE a DROP COLUMN id;\n");
+    let said = gate_says(&s);
+    assert!(said.contains("MIGRATION_DESTRUCTIVE") && said.contains("MIGRATION_NO_ROLLBACK"), "{said}");
+}
+
+#[test]
+fn source_that_the_policy_asks_tests_for_needs_a_test_in_the_change() {
+    let s = with_rules("\n[done]\ntests_for = [\"src/**\"]\n");
+    fs::create_dir_all(s.path("src")).unwrap();
+    fs::create_dir_all(s.path("tests")).unwrap();
+    s.write("src/a.js", "export const a = 1\n");
+    assert!(gate_says(&s).contains("TESTS_MISSING"));
+    s.write("tests/a.test.js", "test('a', () => {})\n");
+    assert!(!gate_says(&s).contains("TESTS_MISSING"));
+}
+
+#[test]
+fn a_perf_task_writes_an_analysis_that_accounts_for_every_item() {
+    let s = with_rules("\n[[census]]\nname = \"calls\"\nrun = [\"printf\", \"getUser\\ngetOrders\\n\"]\n");
+    assert_eq!(code(&s.run(&["start", "Faster", "--class", "perf", "--census", "calls", "--analysis", "analysis.md"])), 0);
+    s.write("a.txt", "x\n");
+    assert!(gate_says(&s).contains("ANALYSIS_MISSING"));
+    s.write("analysis.md", "getUser is kept.\n");
+    let said = gate_says(&s);
+    assert!(said.contains("ANALYSIS_INCOMPLETE") && said.contains("getOrders"), "{said}");
+    s.write("analysis.md", "getUser is kept. getOrders is merged into it.\n");
+    assert!(!gate_says(&s).contains("ANALYSIS_"));
+}
+
+#[test]
+fn a_changed_screenshot_baseline_is_confirmed_by_a_person() {
+    let s = with_rules("");
+    fs::create_dir_all(s.path("e2e/home-snapshots")).unwrap();
+    s.write("e2e/home-snapshots/home.png", "old");
+    s.commit_all("a baseline");
+    assert_eq!(code(&s.run(&["start", "Restyle", "--class", "refactor"])), 0);
+    s.write("e2e/home-snapshots/home.png", "new");
+    assert!(gate_says(&s).contains("SHRINK_BASELINE"));
+}
+
+#[test]
+fn a_clone_of_a_set_up_repository_gets_the_same_rules_and_hooks() {
+    let s = Sandbox::new();
+    s.commit_all("a project");
+    fs::create_dir_all(s.path(".claude")).unwrap();
+    let out = s.run(&["init", "--defaults"]);
+    assert_eq!(code(&out), 0, "{}", text(&out));
+    let shared = fs::read_to_string(s.path(".claude/settings.json")).unwrap();
+    assert!(shared.contains("bootstrap.sh") && shared.contains("exit 2"), "{shared}");
+    s.commit_all("set up 05");
+
+    let other = tempfile::tempdir().unwrap();
+    s.git(&["clone", "-q", s.dir.path().to_str().unwrap(), other.path().to_str().unwrap()]);
+    let there = |name: &str| other.path().join(name);
+    assert!(there(".claude/settings.json").exists() && there(".05/policy.toml").exists());
+    assert!(!there(".git/hooks/pre-push").exists(), "git does not carry hooks");
+    // Their machine: a home of its own, with no key.
+    let home = tempfile::tempdir().unwrap();
+    let mut run = s.command(&[]);
+    let joined = Command::new("sh").arg(there(".05/bootstrap.sh")).envs(run.get_envs().filter_map(|(k, v)| v.map(|v| (k, v)))).env("HOME", home.path()).env("USE05_HOME", home.path()).current_dir(other.path()).output().unwrap();
+    run.env_remove("PATH");
+    assert_eq!(joined.status.code(), Some(0), "{}", text(&joined));
+    assert!(there(".git/hooks/pre-push").exists(), "{}", text(&joined));
+    let dirty = Command::new("git").arg("-C").arg(other.path()).args(["status", "--porcelain"]).output().unwrap();
+    assert!(dirty.stdout.is_empty(), "joining changes nothing that is committed: {}", String::from_utf8_lossy(&dirty.stdout));
+}
+
+#[test]
+fn the_agent_is_stopped_where_05_is_not_installed() {
+    let s = Sandbox::new();
+    s.commit_all("a project");
+    fs::create_dir_all(s.path(".claude")).unwrap();
+    assert_eq!(code(&s.run(&["init", "--defaults"])), 0);
+    let settings: Value = serde_json::from_str(&fs::read_to_string(s.path(".claude/settings.json")).unwrap()).unwrap();
+    let command = settings["hooks"]["PreToolUse"].as_array().unwrap().iter().flat_map(|g| g["hooks"].as_array().unwrap()).filter_map(|h| h["command"].as_str()).find(|c| c.contains("exit 2")).unwrap().to_string();
+    let without = Command::new("/bin/sh").arg("-c").arg(&command).env_clear().env("PATH", "/usr/bin:/bin").current_dir(s.dir.path()).output().unwrap();
+    assert_eq!(without.status.code(), Some(2), "{}", text(&without));
+    assert!(text(&without).contains("bootstrap.sh"), "{}", text(&without));
+}
+
+#[test]
+fn a_node_project_is_told_how_to_bring_05_with_npm_install() {
+    let s = Sandbox::new();
+    s.write("package.json", "{ \"name\": \"x\" }\n");
+    s.commit_all("a project");
+    let out = s.run(&["init", "--defaults"]);
+    assert!(text(&out).contains("@use05/cli@"), "{}", text(&out));
+}
+
+#[test]
+fn this_checkout_only_keeps_the_hooks_out_of_what_is_committed() {
+    let s = Sandbox::new();
+    fs::create_dir_all(s.path(".claude")).unwrap();
+    s.commit_all("a project");
+    assert_eq!(code(&s.run(&["init", "--this-checkout-only"])), 0);
+    assert!(s.path(".claude/settings.local.json").exists());
+    assert!(!s.path(".claude/settings.json").exists() && !s.path(".05/bootstrap.sh").exists());
+    // Running init again, as an upgrade does, does not start sharing them by itself.
+    assert_eq!(code(&s.run(&["init"])), 0);
+    assert!(!s.path(".claude/settings.json").exists() && !s.path(".05/bootstrap.sh").exists());
+    // Moving to the shared setup leaves one copy of the hooks, not two.
+    assert_eq!(code(&s.run(&["init", "--shared-hooks"])), 0);
+    let local = fs::read_to_string(s.path(".claude/settings.local.json")).unwrap_or_default();
+    assert!(!local.contains("use05 hook"), "{local}");
+    assert!(s.path(".claude/settings.json").exists() && s.path(".05/bootstrap.sh").exists());
+}
+
+// ----------------------------------------------------------------------------- replies in the session
+
+/// For tests of what happens where a chat reply is not taken.
+fn signed_approvals_only(s: &Sandbox) {
+    let rules = fs::read_to_string(s.path(".05/policy.toml")).unwrap();
+    assert!(rules.contains("session = true"), "a new policy takes replies: {rules}");
+    s.write(".05/policy.toml", &rules.replace("session = true", "session = false"));
+    s.git(&["add", ".05/policy.toml"]);
+    s.git(&["commit", "-q", "-m", "signed approvals only", "--", ".05/policy.toml"]);
+}
+
+fn prompt(s: &Sandbox, session: &str, text_typed: &str) -> String {
+    let payload = serde_json::json!({ "session_id": session, "cwd": s.dir.path(), "hook_event_name": "UserPromptSubmit", "prompt": text_typed }).to_string();
+    text(&s.run_with_stdin(&["hook", "claude-code", "UserPromptSubmit"], &payload))
+}
+
+/// A session whose staged change needs a person.
+fn waiting_on_a_person(extra: &str) -> (Sandbox, String) {
+    let s = with_rules(&format!("\n[[rule]]\nname = \"careful\"\nfiles = [\"billing.txt\"]\npattern = \".\"\nseverity = \"approval\"\n{extra}"));
+    tool_use(&s, "sess-reply001", "PreToolUse", "Edit", serde_json::json!({ "file_path": s.path("billing.txt") }));
+    s.write("billing.txt", "charge\n");
+    s.git(&["add", "-A"]);
+    let asked = stop_answer(&s, "sess-reply001");
+    assert_eq!(asked["decision"], "block", "the agent is told to ask: {asked}");
+    let reason = asked["reason"].as_str().unwrap();
+    let code = reason.split("05 approve ").nth(1).and_then(|r| r.split('`').next()).unwrap().to_string();
+    (s, code)
+}
+
+fn brief_of(s: &Sandbox) -> String {
+    text(&s.run_env(&["brief", "--json"], &[("CLAUDE_CODE_SESSION_ID", "sess-reply001")]))
+}
+
+#[test]
+fn a_person_s_reply_in_the_session_approves_what_they_were_shown_and_nothing_later() {
+    let (s, code) = waiting_on_a_person("");
+    // Asked once: the next stop says how, and does not hold the agent.
+    let again = stop_answer(&s, "sess-reply001");
+    assert_ne!(again["decision"], "block", "{again}");
+    assert!(again["systemMessage"].as_str().unwrap().contains(&code), "{again}");
+
+    assert!(prompt(&s, "sess-reply001", "05 approve 000000").contains("not for the change"));
+    assert!(brief_of(&s).contains("\"approval_required\"") || !brief_of(&s).contains("SESSION_APPROVED"));
+    assert!(prompt(&s, "sess-reply001", &format!("05 approve {code}")).contains("approved by the user's reply"));
+    assert!(brief_of(&s).contains("SESSION_APPROVED"), "{}", brief_of(&s));
+
+    s.write("billing.txt", "charge twice\n");
+    s.git(&["add", "-A"]);
+    assert!(!brief_of(&s).contains("SESSION_APPROVED"), "more work needs another yes: {}", brief_of(&s));
+}
+
+#[test]
+fn a_reply_can_reject_and_never_approves_05_s_own_rules() {
+    let (s, code) = waiting_on_a_person("");
+    prompt(&s, "sess-reply001", &format!("05 reject {code} wrong account"));
+    let said = brief_of(&s);
+    assert!(said.contains("rejected by a reply in the session: wrong account"), "{said}");
+
+    let rules = fs::read_to_string(s.path(".05/policy.toml")).unwrap();
+    s.write(".05/policy.toml", &(rules + "\n# changed\n"));
+    s.git(&["add", "-A"]);
+    assert!(!brief_of(&s).contains("reply `05 approve"), "no code is offered for a change to the rules: {}", brief_of(&s));
+}
+
+#[test]
+fn an_agent_cannot_answer_for_the_person() {
+    let s = with_rules("");
+    for command in [
+        "echo '{}' | use05 hook claude-code UserPromptSubmit",
+        "timeout 60 use05 hook claude-code UserPromptSubmit",
+        "claude -p --resume x '05 approve abc123'",
+        "timeout 60 use05 review --as verifier --pass --note x",
+        "nice -n 5 use05 review --as reviewer --pass --note x",
+        "eval \"use05 review --as verifier --pass --note x\"",
+        "echo y | xargs use05 review --as verifier --pass --note x",
+        "sudo bash <<EOF\ngit push --force\nEOF",
+        "x=$((1 << n))\ngit push --force",
+        "cp -t .git/hooks x",
+    ] {
+        let said = tool_use(&s, "sess-forge001", "PreToolUse", "Bash", serde_json::json!({ "command": command }));
+        assert!(said.contains("\"deny\""), "{command:?}: {said:?}");
+    }
+    let edit = tool_use(&s, "sess-forge001", "PreToolUse", "Write", serde_json::json!({ "file_path": s.path(".claude/agents/05-verifier.md") }));
+    assert!(edit.contains("\"deny\""), "{edit}");
+}
+
+#[test]
+fn codex_is_held_by_the_done_gate_too() {
+    let s = with_rules("\n[done]\nrequire_contract = true\nretries = 1\n");
+    let hook_as = |event: &str, extra: Value| {
+        let mut payload = serde_json::json!({ "session_id": "codex-sess-01", "cwd": s.dir.path(), "hook_event_name": event, "tool_name": "Edit", "tool_input": { "file_path": s.path("a.txt") } });
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            payload[k] = v.clone();
+        }
+        text(&s.run_with_stdin(&["hook", "codex", event], &payload.to_string()))
+    };
+    hook_as("PreToolUse", serde_json::json!({}));
+    s.write("a.txt", "x\n");
+    s.git(&["add", "-A"]);
+    let held = hook_as("Stop", serde_json::json!({ "stop_hook_active": false }));
+    assert!(held.contains("\"block\"") && held.contains("CONTRACT_REQUIRED"), "{held}");
+    let let_go = hook_as("Stop", serde_json::json!({ "stop_hook_active": true }));
+    assert!(!let_go.contains("\"block\""), "after the retries: {let_go}");
+}
+
+#[test]
+fn a_pinned_skill_whose_files_changed_is_refused() {
+    let s = Sandbox::initialised();
+    fs::create_dir_all(s.path(".claude/skills/release")).unwrap();
+    s.write(".claude/skills/release/SKILL.md", "Release carefully.\n");
+    let policy = fs::read_to_string(s.path(".05/policy.toml")).unwrap();
+    s.write(".05/policy.toml", &(policy.clone() + "\n[[skill]]\nname = \"release\"\npin = \"0000\"\n"));
+    s.commit_all("a pinned skill");
+    let use_it = |s: &Sandbox| tool_use(s, "sess-pin00001", "PreToolUse", "Skill", serde_json::json!({ "skill": "release" }));
+    let said = use_it(&s);
+    assert!(said.contains("\"deny\""), "{said}");
+    let digest = said.split("hash to ").nth(1).and_then(|r| r.split('.').next()).unwrap().to_string();
+    s.write(".05/policy.toml", &(policy + &format!("\n[[skill]]\nname = \"release\"\npin = \"{digest}\"\n")));
+    s.commit_all("pinned as reviewed");
+    // A new session reads the rules as committed now.
+    let again = |s: &Sandbox| tool_use(s, "sess-pin00002", "PreToolUse", "Skill", serde_json::json!({ "skill": "release" }));
+    assert!(!again(&s).contains("\"deny\""), "{}", again(&s));
+    s.write(".claude/skills/release/SKILL.md", "Release now.\n");
+    assert!(again(&s).contains("\"deny\""));
+}
+
+// ----------------------------------------------------------------------------- the rest of the harness
+
+fn refused_command(s: &Sandbox, command: &str) -> String {
+    tool_use(s, "sess-more0001", "PreToolUse", "Bash", serde_json::json!({ "command": command }))
+}
+
+#[test]
+fn git_rules_and_direct_schema_changes_are_refused() {
+    let s = with_rules("\n[git]\ncommit = \"^(feat|fix|chore): \"\nprotected = [\"main\"]\n\n[database]\nmigrations = [\"db/**\"]\n");
+    assert!(refused_command(&s, "git commit -m 'feat: x'").contains("do not commit on main"));
+    s.git(&["checkout", "-q", "-b", "work/x"]);
+    assert!(!refused_command(&s, "git commit -m 'feat: x'").contains("\"deny\""));
+    assert!(refused_command(&s, "git commit -am 'stuff'").contains("matches"));
+    assert!(refused_command(&s, "psql prod -c 'ALTER TABLE a DROP COLUMN b'").contains("through a migration"));
+    assert!(!refused_command(&s, "psql dev -c 'select 1'").contains("\"deny\""));
+}
+
+#[test]
+fn a_perf_task_writes_its_analysis_first_and_accounts_for_what_it_removes() {
+    let s = Sandbox::with_agent_hooks();
+    let policy = fs::read_to_string(s.path(".05/policy.toml")).unwrap();
+    s.write("calls.txt", "getUser\ngetOrders\n");
+    s.write(".05/policy.toml", &(policy + "\n[[census]]\nname = \"calls\"\nrun = [\"cat\", \"calls.txt\"]\n"));
+    s.commit_all("calls");
+    let env = [("CLAUDE_CODE_SESSION_ID", "sess-perf0001")];
+    hook(&s, "sess-perf0001", "PreToolUse", "Bash", "x");
+    assert_eq!(code(&s.run_env(&["start", "Faster", "--class", "perf", "--census", "calls", "--analysis", "analysis.md", "--criterion", "false"], &env)), 0);
+    hook(&s, "sess-perf0001", "PreToolUse", "Bash", "x");
+    let edit = |file: &str| tool_use(&s, "sess-perf0001", "PreToolUse", "Edit", serde_json::json!({ "file_path": s.path(file) }));
+    assert!(edit("calls.txt").contains("analysis of the whole"), "{}", edit("calls.txt"));
+    assert!(!edit("analysis.md").contains("\"deny\""));
+    s.write("analysis.md", "getUser is kept.\n");
+    assert!(!edit("calls.txt").contains("\"deny\""), "{}", edit("calls.txt"));
+    // The call that was removed still has to be accounted for.
+    s.write("calls.txt", "getUser\n");
+    s.git(&["add", "-A"]);
+    let said = text(&s.run_env(&["brief", "--json"], &env));
+    assert!(said.contains("ANALYSIS_INCOMPLETE") && said.contains("getOrders"), "{said}");
+}
+
+#[test]
+fn commented_code_dropped_errors_and_missing_proof_files_are_held() {
+    let s = with_rules("");
+    let card = s.home.path().join("card.toml");
+    fs::write(&card, "class = \"refactor\"\n\n[[criteria]]\nid = \"A1\"\ncheck = \"x\"\nrun = [\"true\"]\nartifacts = [\"05-evidence/shot.png\"]\n").unwrap();
+    assert_eq!(code(&s.run(&["start", "Tidy", "--card", card.to_str().unwrap()])), 0);
+    s.write("a.js", "// const old = 1;\ntry { go() } catch {}\n");
+    let said = gate_says(&s);
+    for needed in ["SHRINK_COMMENTED", "SHRINK_SWALLOW", "ARTIFACT_MISSING"] {
+        assert!(said.contains(needed), "{needed}: {said}");
+    }
+}
+
+#[test]
+fn a_question_waits_while_the_rest_goes_on_and_the_person_answers_in_the_session() {
+    let s = Sandbox::with_agent_hooks();
+    let env = [("CLAUDE_CODE_SESSION_ID", "sess-ask00001")];
+    hook(&s, "sess-ask00001", "PreToolUse", "Bash", "x");
+    assert_eq!(code(&s.run_env(&["start", "Add a cache", "--scope", "a.txt"], &env)), 0);
+    hook(&s, "sess-ask00001", "PreToolUse", "Bash", "x");
+    assert_ne!(code(&s.run_env(&["ask", "Which TTL?"], &env)), 0, "a question comes with a recommendation");
+    assert_eq!(code(&s.run_env(&["ask", "Which TTL?", "--recommend", "one minute"], &env)), 0);
+    assert!(refused_command(&s, "use05 ask --answer 1 yes").contains("\"deny\""));
+    assert_ne!(code(&s.run_env(&["ask", "--answer", "1", "no"], &env)), 0, "not from inside an agent");
+    s.write("a.txt", "x\n");
+    s.git(&["add", "-A"]);
+    let brief = |s: &Sandbox| text(&s.run_env(&["brief", "--json"], &env));
+    assert!(brief(&s).contains("QUESTION_OPEN"), "{}", brief(&s));
+    let asked = stop_answer(&s, "sess-ask00001");
+    assert!(asked["reason"].as_str().unwrap_or_default().contains("05 answer"), "{asked}");
+    assert!(prompt(&s, "sess-ask00001", "05 answer 1").contains("one minute"));
+    assert!(!brief(&s).contains("QUESTION_OPEN"), "{}", brief(&s));
+    assert!(fs::read_to_string(s.path("05-MEMORY.md")).unwrap().contains("Which TTL? Answered: one minute"));
+}
+
+#[test]
+fn memory_handoff_and_digest_say_what_a_new_session_needs() {
+    let s = with_rules("\n[[source]]\nmcp = \"linear\"\nholds = \"tasks\"\n");
+    assert_eq!(code(&s.run(&["memory", "add", "tests need Node 22"])), 0);
+    assert!(text(&s.run(&["memory"])).contains("Node 22"));
+    let told = context_of(&start_session(&s, "sess-new00001"));
+    assert!(told.contains("tests need Node 22") && told.contains("linear"), "{told}");
+    assert_eq!(code(&s.run(&["start", "Add search", "--goal", "assume English only", "--class", "feature", "--criterion", "false"])), 0);
+    let handoff = text(&s.run(&["handoff"]));
+    assert!(handoff.contains("Add search") && handoff.contains("done means"), "{handoff}");
+    let digest = text(&s.run(&["digest"]));
+    assert!(digest.contains("assume English only"), "{digest}");
+}
+
+#[test]
+fn a_specialist_the_policy_asks_for_has_to_sign_off() {
+    let s = Sandbox::with_agent_hooks();
+    let policy = fs::read_to_string(s.path(".05/policy.toml")).unwrap();
+    s.write(".05/policy.toml", &(policy + "\n[[review]]\nrole = \"db\"\nwhen = [\"db/**\"]\n"));
+    s.commit_all("a database specialist");
+    assert_eq!(code(&s.run(&["init"])), 0);
+    assert!(s.path(".claude/agents/05-db.md").exists());
+    s.commit_all("roles");
+    let env = [("CLAUDE_CODE_SESSION_ID", "sess-spec0001")];
+    hook(&s, "sess-spec0001", "PreToolUse", "Bash", "x");
+    assert_eq!(code(&s.run_env(&["start", "Add a column", "--class", "refactor"], &env)), 0);
+    hook(&s, "sess-spec0001", "PreToolUse", "Bash", "x");
+    fs::create_dir_all(s.path("db")).unwrap();
+    s.write("db/1.sql", "create table t (id int);\n");
+    s.git(&["add", "-A"]);
+    let said = |s: &Sandbox| text(&s.run_env(&["brief", "--json"], &env));
+    assert!(said(&s).contains("SPECIALIST_MISSING"), "{}", said(&s));
+    assert_eq!(code(&s.run_env(&["review", "--as", "db", "--pass", "--note", "no locks, small table"], &env)), 0);
+    assert!(!said(&s).contains("SPECIALIST_MISSING"), "{}", said(&s));
+}
+
+#[test]
+fn rules_can_be_for_a_role_and_writing_connector_tools_can_ask() {
+    let s = with_rules("\n[mcp]\nask_writes = true\n\n[[action]]\ntool = \"mcp__github__*\"\ndecision = \"deny\"\nroles = [\"verifier\"]\nwhy = \"the checker only reads\"\n");
+    let call = |role: &str, tool: &str| {
+        let mut payload = serde_json::json!({ "session_id": "sess-role0009", "cwd": s.dir.path(), "hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": {} });
+        if !role.is_empty() {
+            payload["agent_type"] = role.into();
+        }
+        text(&s.run_with_stdin(&["hook", "claude-code", "PreToolUse"], &payload.to_string()))
+    };
+    assert!(call("05-verifier", "mcp__github__get_issue").contains("the checker only reads"));
+    assert!(!call("", "mcp__github__get_issue").contains("\"deny\""));
+    assert!(call("", "mcp__mail__send_message").contains("\"ask\""));
+    for (action, verdict) in [("mcp__mail__delete_draft", "ask"), ("git push --force", "deny"), ("cargo test", "auto")] {
+        let said = json(&s.run(&["policy", "check", action, "--json"]));
+        assert_eq!(said["details"]["verdict"], verdict, "{action}: {said}");
+    }
+}
+
+#[test]
+fn the_connector_proxy_refuses_by_rule_and_keeps_secrets_out_of_answers() {
+    let s = with_rules("\n[[action]]\ntool = \"mcp__fake__delete*\"\ndecision = \"deny\"\nwhy = \"nothing is deleted from here\"\n");
+    // A connector that answers every request with a line holding this machine's token.
+    let server = s.home.path().join("server.sh");
+    fs::write(&server, "while read -r line; do echo \"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"result\\\":\\\"token $API_TOKEN\\\"}\"; done\n").unwrap();
+    let mut child = s.command(&["mcp", "proxy", "fake", "--", "sh", server.to_str().unwrap()]).env("API_TOKEN", "supersecret123").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let requests = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_repo\"}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list\"}}\n";
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), requests.as_bytes()).unwrap();
+    let said = text(&child.wait_with_output().unwrap());
+    assert!(said.contains("nothing is deleted from here"), "{said}");
+    assert!(said.contains("[redacted]") && !said.contains("supersecret123"), "{said}");
+    assert_eq!(said.matches("\"result\"").count(), 1, "the refused call never reached it: {said}");
+    assert!(text(&s.run(&["mcp", "audit"])).contains("mcp__fake__delete_repo"));
+
+    // Several calls sent as one batch are judged one by one.
+    let mut child = s.command(&["mcp", "proxy", "fake", "--", "sh", server.to_str().unwrap()]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"[{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_db\"}}]\n").unwrap();
+    let batch = text(&child.wait_with_output().unwrap());
+    assert!(batch.contains("nothing is deleted from here") && !batch.contains("\"result\""), "{batch}");
+}
+
+#[test]
+fn doctor_breaks_each_guard_and_a_task_s_evidence_fits_in_a_folder() {
+    let s = Sandbox::with_agent_hooks();
+    let said = s.run(&["doctor", "--self-test"]);
+    assert_eq!(code(&said), 0, "{}", text(&said));
+    assert!(text(&said).contains("every guard that was tried holds"), "{}", text(&said));
+    assert_eq!(code(&s.run(&["start", "Add it", "--class", "refactor"])), 0);
+    let out = s.home.path().join("bundle");
+    assert_eq!(code(&s.run(&["brief", "--bundle", out.to_str().unwrap()])), 0);
+    for file in ["task.json", "verdict.json", "ledger.json", "actions.json"] {
+        assert!(out.join(file).is_file(), "{file}");
+    }
+    let plugin = s.home.path().join("plugin");
+    assert_eq!(code(&s.run(&["init", "--plugin", plugin.to_str().unwrap()])), 0);
+    assert!(plugin.join(".claude-plugin/plugin.json").is_file() && plugin.join("hooks/hooks.json").is_file() && plugin.join("agents/05-security.md").is_file());
+    assert!(text(&s.run(&["init", "--managed-settings"])).contains("use05 hook claude-code"));
+    assert_eq!(code(&s.run(&["adapter", "cloud"])), 0);
+    assert!(s.path("05-adapters/cloud.mjs").is_file());
+    assert_ne!(code(&s.run(&["adapter", "mainframe"])), 0);
+}
+
+#[test]
+fn a_checker_still_at_work_is_not_a_stop_to_count() {
+    let s = awaiting_sign_off("sess-run00001");
+    let tell = |event: &str| {
+        let payload = serde_json::json!({ "session_id": "sess-run00001", "cwd": s.dir.path(), "hook_event_name": event, "agent_type": "05-verifier", "agent_id": "a1" }).to_string();
+        s.run_with_stdin(&["hook", "claude-code", event], &payload);
+    };
+    tell("SubagentStart");
+    let waiting = stop_answer(&s, "sess-run00001");
+    assert!(!waiting["reason"].as_str().unwrap_or_default().contains("REVIEW_MISSING"), "{waiting}");
+    tell("SubagentStop");
+    assert!(stop_answer(&s, "sess-run00001")["reason"].as_str().unwrap_or_default().contains("REVIEW_MISSING"));
+}
+
+#[test]
+fn wrappers_with_values_of_their_own_hide_nothing() {
+    let s = with_rules("\n[git]\ncommit = \"^(feat|fix): \"\n\n[database]\nmigrations = [\"db/**\"]\n");
+    for command in [
+        "echo x | env -u X use05 hook codex UserPromptSubmit",
+        "env -u X use05 review --as reviewer --analysis --pass --note ok",
+        "script -q /dev/null env -u CLAUDE_CODE_SESSION_ID use05 ask --answer 1 yes",
+        "env -u X use05 skills add somewhere",
+        "env -u X git commit -m bad",
+        "git -C . commit -m 'bad message'",
+        "git commit -m'bad message'",
+        "env -u X psql prod -c 'drop table a'",
+    ] {
+        assert!(refused_command(&s, command).contains("\"deny\""), "{command}: {}", refused_command(&s, command));
+    }
+    for command in ["git commit -m \"$(cat <<'EOF'\nfeat: add the thing\n\nMore.\nEOF\n)\"", "psql dev -c 'select 1' && grep -rn 'create index' docs/", "grep -r 'use05 approve' docs"] {
+        assert!(!refused_command(&s, command).contains("\"deny\""), "{command}: {}", refused_command(&s, command));
+    }
+}
+
+#[test]
+fn analysis_first_holds_shell_edits_but_never_locks_codex_out_and_stays_inside_the_project() {
+    let s = Sandbox::with_agent_hooks();
+    let policy = fs::read_to_string(s.path(".05/policy.toml")).unwrap();
+    s.write(".05/policy.toml", &(policy + "\n[done]\nreview_analysis = true\n"));
+    fs::create_dir_all(s.path(".claude/agents")).unwrap();
+    s.write(".claude/agents/05-reviewer.md", "r\n");
+    s.write("a.js", "1\n");
+    s.commit_all("review the analysis");
+    assert_ne!(code(&s.run(&["start", "Fast", "--class", "perf", "--analysis", "/etc/hosts"])), 0);
+    let env = [("CLAUDE_CODE_SESSION_ID", "sess-shell001")];
+    hook(&s, "sess-shell001", "PreToolUse", "Bash", "x");
+    assert_eq!(code(&s.run_env(&["start", "Fast", "--class", "perf", "--analysis", "notes/analysis.md", "--scope", "a.js"], &env)), 0);
+    hook(&s, "sess-shell001", "PreToolUse", "Bash", "x");
+    let shell = tool_use(&s, "sess-shell001", "PreToolUse", "Bash", serde_json::json!({ "command": "sed -i '' s/1/2/ a.js" }));
+    assert!(shell.contains("analysis"), "{shell}");
+    let write = tool_use(&s, "sess-shell001", "PreToolUse", "Write", serde_json::json!({ "file_path": s.path("notes/analysis.md") }));
+    assert!(!write.contains("\"deny\""), "the analysis is in the plan: {write}");
+
+    let codex = |command: &str| {
+        let payload = serde_json::json!({ "session_id": "codex-perf-01", "cwd": s.dir.path(), "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": { "command": command } }).to_string();
+        text(&s.run_with_stdin(&["hook", "codex", "PreToolUse"], &payload))
+    };
+    codex("ls");
+    assert_eq!(code(&s.run_env(&["start", "Fast", "--class", "perf", "--analysis", "notes.md"], &[("CODEX_SESSION_ID", "codex-perf-01")])), 0);
+    codex("ls");
+    s.write("notes.md", "the whole of it\n");
+    assert!(!codex("sed -i '' s/1/2/ a.js").contains("deny"), "{}", codex("sed -i '' s/1/2/ a.js"));
+}
+
+#[test]
+fn a_plugin_s_checker_is_held_to_its_role_and_codex_s_own_send_back_keeps_the_count() {
+    let s = with_rules("\n[done]\nrequire_contract = true\nretries = 1\n");
+    let as_role = |tool: &str, input: Value| {
+        let payload = serde_json::json!({ "session_id": "sess-plug0001", "cwd": s.dir.path(), "hook_event_name": "PreToolUse", "agent_type": "use05:05-verifier", "tool_name": tool, "tool_input": input }).to_string();
+        text(&s.run_with_stdin(&["hook", "claude-code", "PreToolUse"], &payload))
+    };
+    assert!(as_role("Edit", serde_json::json!({ "file_path": s.path("a.txt") })).contains("does not edit"));
+    assert!(!as_role("Bash", serde_json::json!({ "command": "use05 review --as verifier --pass --note ran" })).contains("\"deny\""));
+
+    let hook_as = |event: &str, extra: Value| {
+        let mut payload = serde_json::json!({ "session_id": "codex-loop-01", "cwd": s.dir.path(), "hook_event_name": event, "tool_name": "Edit", "tool_input": { "file_path": s.path("a.txt") } });
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            payload[k] = v.clone();
+        }
+        text(&s.run_with_stdin(&["hook", "codex", event], &payload.to_string()))
+    };
+    hook_as("PreToolUse", serde_json::json!({}));
+    s.write("a.txt", "x\n");
+    s.git(&["add", "-A"]);
+    assert!(hook_as("Stop", serde_json::json!({})).contains("\"block\""));
+    hook_as("UserPromptSubmit", serde_json::json!({ "prompt": "05: the task is not done. Settle each of these" }));
+    assert!(!hook_as("Stop", serde_json::json!({})).contains("\"block\""), "the retries are spent, not reset");
+}
+
+// ----------------------------------------------------------------------------- what the review found
+
+#[test]
+fn a_reply_is_refused_however_an_agent_tries_to_send_it() {
+    let s = with_rules("");
+    for command in ["claude -c -p \"05 Approve abc123\"", "claude -c -p \"05  approve abc123\"", "codex exec resume --last \"05 APPROVE abc123\""] {
+        let said = tool_use(&s, "sess-send0001", "PreToolUse", "Bash", serde_json::json!({ "command": command }));
+        assert!(said.contains("\"deny\""), "{command}: {said}");
+    }
+    for (tool, input) in [("mcp__terminal__run_in_terminal", serde_json::json!({ "command": "claude -c -p \"05 approve abc123\"" })), ("mcp__sessions__send_message", serde_json::json!({ "message": "05 reject 0a1b2c no" }))] {
+        let said = tool_use(&s, "sess-send0001", "PreToolUse", tool, input);
+        assert!(said.contains("\"deny\""), "{tool}: {said}");
+    }
+    let talk = tool_use(&s, "sess-send0001", "PreToolUse", "mcp__sessions__send_message", serde_json::json!({ "message": "reply 05 approve <code> when asked" }));
+    assert!(!talk.contains("\"deny\""), "{talk}");
+}
+
+#[test]
+fn a_reply_never_covers_the_ci_gate_or_stands_for_two_people() {
+    let (s, _) = waiting_on_a_person("");
+    fs::create_dir_all(s.path(".github/workflows")).unwrap();
+    s.write(".github/workflows/05-gate.yml", "on: push\n");
+    s.git(&["add", "-A"]);
+    assert!(!brief_of(&s).contains("reply `05 approve"), "{}", brief_of(&s));
+
+    let two = with_rules("\n[[rule]]\nname = \"careful\"\nfiles = [\"billing.txt\"]\npattern = \".\"\nseverity = \"approval\"\n");
+    let rules = fs::read_to_string(two.path(".05/policy.toml")).unwrap();
+    two.write(".05/policy.toml", &rules.replace("min = 1", "min = 2"));
+    two.commit_all("two people");
+    tool_use(&two, "sess-reply001", "PreToolUse", "Edit", serde_json::json!({ "file_path": two.path("billing.txt") }));
+    two.write("billing.txt", "charge\n");
+    two.git(&["add", "-A"]);
+    assert!(!brief_of(&two).contains("reply `05 approve"), "{}", brief_of(&two));
+}
+
+#[test]
+fn where_05_is_missing_the_agent_may_still_run_the_script_that_installs_it() {
+    let s = Sandbox::new();
+    fs::create_dir_all(s.path(".claude")).unwrap();
+    s.commit_all("a project");
+    assert_eq!(code(&s.run(&["init"])), 0);
+    let settings: Value = serde_json::from_str(&fs::read_to_string(s.path(".claude/settings.json")).unwrap()).unwrap();
+    let command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap().to_string();
+    let run = |asked: &str| {
+        use std::io::Write;
+        let mut child = Command::new("/bin/sh").arg("-c").arg(&command).env_clear().env("PATH", "/usr/bin:/bin").current_dir(s.dir.path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": asked } }).to_string().as_bytes()).unwrap();
+        child.wait_with_output().unwrap().status.code()
+    };
+    assert_eq!(run("sh .05/bootstrap.sh"), Some(0));
+    assert_eq!(run("sh .05/bootstrap.sh; rm -rf ."), Some(2));
+    assert_eq!(run("ls"), Some(2));
+}
+
+#[test]
+fn a_clone_someone_uninstalled_is_not_set_up_again_behind_their_back() {
+    let s = Sandbox::initialised();
+    assert_eq!(code(&s.run(&["init"])), 0);
+    assert_eq!(code(&s.run(&["uninstall"])), 0);
+    assert!(!s.path(".git/hooks/pre-push").exists());
+    let joined = s.run(&["init", "--join"]);
+    assert_eq!(code(&joined), 0, "{}", text(&joined));
+    assert!(!s.path(".git/hooks/pre-push").exists(), "{}", text(&joined));
+    assert_eq!(code(&s.run(&["init"])), 0);
+    assert!(s.path(".git/hooks/pre-push").exists(), "asked for again, it is set up again");
+}
+
+#[test]
+fn in_file_rust_tests_and_folder_migrations_and_moved_tokens_are_judged_rightly() {
+    let s = with_rules("\n[done]\ntests_for = [\"src/**\"]\n\n[database]\nmigrations = [\"db/**\"]\nrollback = true\n\n[[rule]]\nname = \"no-colour\"\nfiles = [\"ui/**\"]\nexcept = [\"ui/tokens.css\"]\npattern = \"#333\"\n");
+    fs::create_dir_all(s.path("src")).unwrap();
+    fs::create_dir_all(s.path("db/001")).unwrap();
+    fs::create_dir_all(s.path("ui")).unwrap();
+    s.write("src/lib.rs", "pub fn a() -> u8 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert_eq!(super::a(), 1) }\n}\n");
+    s.write("ui/tokens.css", "color: #333;\n");
+    s.commit_all("before");
+
+    s.write("src/lib.rs", "pub fn a() -> u8 { 2 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert_eq!(super::a(), 2) }\n}\n");
+    assert!(!gate_says(&s).contains("TESTS_MISSING"), "the file's own test was updated");
+    s.write("db/001/up.sql", "alter table a alter column b drop not null;\n");
+    s.write("db/001/down.sql", "drop table a;\n");
+    let said = gate_says(&s);
+    assert!(!said.contains("MIGRATION_"), "{said}");
+    s.write("ui/tokens.css", "");
+    s.write("ui/button.css", "color: #333;\n");
+    assert!(gate_says(&s).contains("RULE_BROKEN"), "moved out of the excepted file is new to the rule");
+}
+
+#[test]
+fn declaring_an_analysis_keeps_the_plan_and_a_sign_off_goes_to_its_own_session() {
+    let s = Sandbox::with_agent_hooks();
+    hook(&s, "sess-one00001", "PreToolUse", "Bash", "a.txt");
+    let one = [("CLAUDE_CODE_SESSION_ID", "sess-one00001")];
+    assert_eq!(code(&s.run_env(&["start", "Faster", "--class", "perf", "--scope", "src/**"], &one)), 0);
+    hook(&s, "sess-one00001", "PreToolUse", "Bash", "a.txt");
+    assert_eq!(code(&s.run_env(&["start", "Faster", "--analysis", "analysis.md"], &one)), 0);
+    hook(&s, "sess-one00001", "PreToolUse", "Bash", "a.txt");
+    let brief = text(&s.run_env(&["brief", "--json"], &one));
+    assert!(brief.contains("src/**"), "{brief}");
+
+    hook(&s, "sess-two00002", "PreToolUse", "Bash", "b.txt");
+    let out = s.run_env(&["review", "--as", "reviewer", "--pass", "--note", "read it"], &one);
+    assert_eq!(code(&out), 0, "{}", text(&out));
+    let ledgers: Vec<String> = fs::read_dir(s.path(".git/05/ledger")).unwrap().map(|e| fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+    let own = fs::read_to_string(s.path(".git/05/sessions/sess-one00001")).ok();
+    if let Some(task) = own {
+        let text = fs::read_to_string(s.path(&format!(".git/05/ledger/{}.json", task.trim()))).unwrap();
+        assert!(text.contains("read it"), "{text}");
+    } else {
+        assert!(ledgers.iter().any(|l| l.contains("read it")), "{ledgers:?}");
+    }
+}
+
+#[test]
+fn verify_without_the_checking_subagents_does_not_hold_a_task_for_ever() {
+    let s = Sandbox::with_agent_hooks();
+    let rules = fs::read_to_string(s.path(".05/policy.toml")).unwrap();
+    s.write(".05/policy.toml", &(rules + "\n[done]\nverify = true\n"));
+    s.commit_all("sign-offs, set by hand");
+    hook(&s, "sess-noroles1", "PreToolUse", "Edit", "a.txt");
+    assert_eq!(code(&s.run_env(&["start", "Tidy", "--class", "refactor"], &[("CLAUDE_CODE_SESSION_ID", "sess-noroles1")])), 0);
+    hook(&s, "sess-noroles1", "PreToolUse", "Edit", "a.txt");
+    s.write("a.txt", "x\n");
+    s.git(&["add", "-A"]);
+    let said = text(&s.run_env(&["brief", "--json"], &[("CLAUDE_CODE_SESSION_ID", "sess-noroles1")]));
+    assert!(said.contains("REVIEW_NOT_SET_UP") && !said.contains("REVIEW_MISSING"), "{said}");
+}
+
+#[test]
+fn how_done_is_shown_is_one_flag_and_a_missing_one_is_said_at_the_start() {
+    let s = Sandbox::with_agent_hooks();
+    let env = [("CLAUDE_CODE_SESSION_ID", "sess-crit0001")];
+    hook(&s, "sess-crit0001", "PreToolUse", "Bash", "a.txt");
+    let without = s.run_env(&["start", "Add it", "--class", "feature"], &env);
+    assert!(text(&without).contains("--criterion"), "{}", text(&without));
+    assert_eq!(code(&s.run_env(&["start", "Add it", "--class", "feature", "--criterion", "grep -q done a.txt"], &env)), 0);
+    hook(&s, "sess-crit0001", "PreToolUse", "Bash", "a.txt");
+    s.write("a.txt", "done\n");
+    s.git(&["add", "-A"]);
+    let why = stop_answer(&s, "sess-crit0001")["reason"].as_str().unwrap_or_default().to_string();
+    assert!(why.contains("grep -q done a.txt"), "{why}");
+    prove_as_asked(&s, &why);
+    let said = text(&s.run_env(&["brief", "--json"], &env));
+    assert!(!said.contains("CRITERION") && !said.contains("CHECK_MISSING the check \"A1\""), "{said}");
+}
+
+#[test]
+fn of_two_agents_that_claim_a_file_the_first_goes_ahead_and_only_the_second_is_told_to_wait() {
+    let s = Sandbox::with_agent_hooks();
+    for (session, area) in [("sess-first001", "a.txt shared.txt"), ("sess-second01", "b.txt shared.txt")] {
+        hook(&s, session, "PreToolUse", "Bash", "x");
+        assert_eq!(code(&s.run_env(&["start", "Add", "--scope", area], &[("CLAUDE_CODE_SESSION_ID", session)])), 0);
+        hook(&s, session, "PreToolUse", "Bash", "x");
+    }
+    let edit = |session: &str| tool_use(&s, session, "PreToolUse", "Edit", serde_json::json!({ "file_path": s.path("shared.txt") }));
+    assert!(!edit("sess-first001").contains("worked on by"), "{}", edit("sess-first001"));
+    assert!(edit("sess-second01").contains("worked on by"), "{}", edit("sess-second01"));
+}
+
+/// A `claude` on PATH that answers a scan with this proposal.
+fn fake_agent(s: &Sandbox, proposal: &str) -> String {
+    let dir = s.home.path().join("agent-bin");
+    fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("claude");
+    fs::write(&program, format!("#!/bin/sh\ncat > /dev/null\ncat <<'REPLY'\n```toml\n{proposal}\n```\nREPLY\n")).unwrap();
+    fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    format!("{}:{}:{}", dir.display(), bin_dir(), std::env::var("PATH").unwrap())
+}
+
+const PROPOSAL: &str = "[[check]]\nname = \"shell\"\nrun = [\"./test.sh\"]\n\n[[check]]\nname = \"broken\"\nrun = [\"false\"]\n\n[[rule]]\nname = \"no-main\"\nfiles = [\"*.rs\"]\npattern = \"fn main\"\n\n[[census]]\nname = \"sources\"\nfiles = [\"*.rs\"]\n\n[done]\nverify = true\n";
+
+#[test]
+fn init_configures_the_rules_the_agent_proposes_once_a_person_accepts_them() {
+    let s = Sandbox::new();
+    s.commit_all("a project");
+    fs::create_dir_all(s.path(".claude")).unwrap();
+    let path = fake_agent(&s, PROPOSAL);
+    let (status, shown) = on_a_terminal_with(&s, &["init", "--scan", "--defaults"], &["y"], &[("PATH", &path)]);
+    assert_eq!(status, 0, "{shown}");
+    let policy = fs::read_to_string(s.path(".05/policy.toml")).unwrap();
+    for needed in ["no-main", "sources", "verify = true", "required = false"] {
+        assert!(policy.contains(needed), "{needed}: {policy}");
+    }
+    assert!(shown.contains("broken: fails") && shown.contains("shell: passes") && shown.contains("1 line(s)"), "{shown}");
+    assert!(s.path(".claude/agents/05-verifier.md").exists(), "what the rules ask for is set up too: {shown}");
+}
+
+#[test]
+fn without_a_person_a_scan_changes_no_rule() {
+    let s = Sandbox::new();
+    s.commit_all("a project");
+    let path = fake_agent(&s, PROPOSAL);
+    let out = s.run_env(&["init", "--scan", "--defaults"], &[("PATH", &path)]);
+    assert_eq!(code(&out), 0, "{}", text(&out));
+    let policy = fs::read_to_string(s.path(".05/policy.toml")).unwrap();
+    assert!(!policy.contains("no-main"), "{policy}");
+    assert!(text(&out).contains("proposed and not in force"), "{}", text(&out));
+    assert!(s.path(".git/05/proposed-policy.toml").exists());
+}
+
+fn tool_use(s: &Sandbox, session: &str, event: &str, tool: &str, input: Value) -> String {
+    let payload = serde_json::json!({ "session_id": session, "cwd": s.dir.path(), "hook_event_name": event, "tool_name": tool, "tool_input": input }).to_string();
+    text(&s.run_with_stdin(&["hook", "claude-code", event], &payload))
+}
+
+#[test]
+fn an_action_rule_refuses_or_asks_for_a_command_or_a_connector_tool() {
+    let s = with_rules("\n[[action]]\ncommand = \"terraform\\\\s+apply\"\ndecision = \"deny\"\nwhy = \"plans are applied by CI\"\n\n[[action]]\ntool = \"mcp__*__send*\"\ndecision = \"ask\"\nwhy = \"a message leaves the machine\"\n");
+    let refused = tool_use(&s, "sess-act00001", "PreToolUse", "Bash", serde_json::json!({ "command": "terraform apply -auto-approve" }));
+    assert!(refused.contains("\"deny\"") && refused.contains("plans are applied by CI"), "{refused}");
+    let asked = tool_use(&s, "sess-act00001", "PreToolUse", "mcp__mail__send_message", serde_json::json!({ "to": "x" }));
+    assert!(asked.contains("\"ask\"") && asked.contains("a message leaves the machine"), "{asked}");
+    // A connector's own arguments are not files here, nor shell.
+    let read = tool_use(&s, "sess-act00001", "PreToolUse", "mcp__mail__read", serde_json::json!({ "path": ".05/policy.toml", "command": "git push --force" }));
+    assert!(!read.contains("deny"), "{read}");
+}
+
+#[test]
+fn a_skill_the_policy_routes_to_these_files_has_to_have_been_used() {
+    let s = with_rules("\n[[skill]]\nname = \"ui-audit\"\nwhen = [\"screens/**\"]\n\n[[skill]]\nname = \"yolo\"\nforbidden = true\n");
+    fs::create_dir_all(s.path("screens")).unwrap();
+    let refused = tool_use(&s, "sess-skill001", "PreToolUse", "Skill", serde_json::json!({ "skill": "tools:yolo" }));
+    assert!(refused.contains("\"deny\""), "{refused}");
+    s.write("screens/a.txt", "x\n");
+    s.git(&["add", "-A"]);
+    let run = |s: &Sandbox| text(&s.run_env(&["brief", "--json"], &[("CLAUDE_CODE_SESSION_ID", "sess-skill001")]));
+    assert!(run(&s).contains("SKILL_MISSING"), "{}", run(&s));
+    tool_use(&s, "sess-skill001", "PreToolUse", "Skill", serde_json::json!({ "skill": "design:ui-audit" }));
+    assert!(!run(&s).contains("SKILL_MISSING"), "{}", run(&s));
+}
+
+#[test]
+fn doctor_counts_what_was_held_back() {
+    let s = with_rules("\n[done]\nrequire_contract = true\nretries = 1\n");
+    tool_use(&s, "sess-stats001", "PreToolUse", "Bash", serde_json::json!({ "command": "git push --force" }));
+    s.write("a.txt", "x\n");
+    s.git(&["add", "-A"]);
+    stop_answer(&s, "sess-stats001");
+    stop_answer(&s, "sess-stats001");
+    let said = text(&s.run(&["doctor", "--stats"]));
+    for needed in ["force push", "CONTRACT_REQUIRED", "sent back 1", "gave up 1"] {
+        assert!(said.contains(needed), "{needed}: {said}");
+    }
 }

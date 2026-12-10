@@ -22,7 +22,17 @@ const BLOCK_BEGIN: &str = "<!-- 05:begin -->";
 const BLOCK_END: &str = "<!-- 05:end -->";
 const AGENT_COMMAND_PREFIX: &str = "use05 hook ";
 
+/// Left by `uninstall`, so that a session or an install does not put it back.
+const UNINSTALLED: &str = "uninstalled";
+
 pub struct Args {
+    /// `--shared-hooks` given: share even a setup that was kept to this checkout.
+    pub share: bool,
+    /// Only set this clone up.
+    pub join: bool,
+    /// `Some(true)` scans, `Some(false)` never offers it.
+    pub scan: Option<bool>,
+    pub scan_with: Option<crate::cmd::scan::Agent>,
     pub ci: Option<String>,
     pub no_hooks: bool,
     /// Claude Code's hooks in the committed settings, so they travel with the repository (D86).
@@ -268,6 +278,7 @@ pub(crate) fn policy_template(checks: &[CheckDef]) -> String {
          [approvals]\n\
          min = 1\n\
          expire_days = 7\n\
+         session = true             # a person's reply in the agent session (\"05 approve <code>\") approves; false: signed approvals only\n\
          \n\
          [record]\n\
          middle = \"local\"           # what agents did is recorded on this machine, never uploaded\n\
@@ -303,11 +314,12 @@ fn lock_in_template(template: &str, lock: &str) -> String {
 /// so a use05 installed for the whole machine still wins.
 const LOCAL_BIN_PATH: &str = "PATH=\"$PATH:$(git rev-parse --path-format=absolute --git-common-dir)/../node_modules/.bin\"";
 
+/// How committed hooks call use05: the project's own copy counts too, for whoever clones it.
 /// How hooks call use05: by name, and when this copy was run from a project's `node_modules`
 /// (`npx use05 init`), with that `node_modules/.bin` added to PATH so the hooks find it.
-fn hook_runner() -> String {
+fn hook_runner(shared: bool) -> String {
     let local = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok()).is_some_and(|p| p.components().any(|c| c.as_os_str() == "node_modules"));
-    if local { format!("{LOCAL_BIN_PATH} ") } else { String::new() }
+    if shared || local { format!("{LOCAL_BIN_PATH} ") } else { String::new() }
 }
 
 /// In a Claude Code cloud session (D86): install this 05 when the session lacks it, and report to
@@ -323,7 +335,7 @@ fn cloud_session_hook() -> Value {
 pub const CLAUDE_EVENTS: &[&str] = &["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SubagentStart", "SubagentStop", "SessionEnd"];
 
 /// The same for Codex.
-pub const CODEX_EVENTS: &[&str] = &["PreToolUse", "PostToolUse", "Stop", "SubagentStart", "SubagentStop"];
+pub const CODEX_EVENTS: &[&str] = &["UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SubagentStart", "SubagentStop"];
 
 /// Events this version installs that the hooks already in the repository lack, once any of 05's
 /// hooks is there: what an older 05 installed. Nothing when no agent hooks are installed at all.
@@ -336,6 +348,11 @@ pub fn missing_hook_events(top: &Path) -> Vec<&'static str> {
         events.iter().copied().filter(|e| !texts.iter().any(|t| t.contains(&format!("{AGENT_COMMAND_PREFIX}{agent} {e}")))).collect()
     };
     let mut missing = installed("claude-code", &[".claude/settings.local.json", ".claude/settings.json"], CLAUDE_EVENTS);
+    // Hooks from before connector and skill calls were seen.
+    let ours: Vec<String> = [".claude/settings.local.json", ".claude/settings.json"].iter().filter_map(|f| fs::read_to_string(top.join(f)).ok()).filter(|t| t.contains(AGENT_COMMAND_PREFIX)).collect();
+    if !ours.is_empty() && !ours.iter().any(|t| t.contains("mcp__")) {
+        missing.push("PreToolUse for connectors and skills");
+    }
     for e in installed("codex", &[".codex/hooks.json"], CODEX_EVENTS) {
         if !missing.contains(&e) {
             missing.push(e);
@@ -344,27 +361,45 @@ pub fn missing_hook_events(top: &Path) -> Vec<&'static str> {
     missing
 }
 
-fn claude_hook_json() -> Value {
+/// The hooks as a plugin or managed settings carry them: they call use05 wherever it is.
+pub fn plugin_hooks() -> Value {
+    claude_hook_json(false)
+}
+
+/// `shared` hooks are committed: they install 05 for whoever works here, and stop the agent
+/// where it cannot be.
+fn claude_hook_json(shared: bool) -> Value {
     // The Stop hook may prove the change before the agent finishes (D65), so it gets longer.
-    let run = hook_runner();
+    let run = hook_runner(shared);
     let hook = |event: &str| json!({ "type": "command", "command": format!("{run}{AGENT_COMMAND_PREFIX}claude-code {event}"), "timeout": if event == "Stop" { 90 } else { 10 } });
-    json!({
+    let mut json = json!({
         "SessionStart": [ { "hooks": [cloud_session_hook(), hook("SessionStart")] } ],
         "UserPromptSubmit": [ { "hooks": [hook("UserPromptSubmit")] } ],
-        "PreToolUse":   [ { "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|Read|Grep|Glob", "hooks": [hook("PreToolUse")] } ],
+        "PreToolUse":   [ { "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|Read|Grep|Glob|Skill|mcp__.*", "hooks": [hook("PreToolUse")] } ],
         "PostToolUse":  [ { "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash", "hooks": [hook("PostToolUse")] } ],
         "Stop":         [ { "hooks": [hook("Stop")] } ],
         "SubagentStart": [ { "hooks": [hook("SubagentStart")] } ],
         "SubagentStop": [ { "hooks": [hook("SubagentStop")] } ],
         "SessionEnd":   [ { "hooks": [hook("SessionEnd")] } ],
-    })
+    });
+    if shared {
+        use crate::cmd::team;
+        if let Some(list) = json["SessionStart"][0]["hooks"].as_array_mut() {
+            *list = vec![team::session_hook(&format!("{LOCAL_BIN_PATH};"), AGENT_COMMAND_PREFIX)];
+        }
+        if let Some(list) = json["PreToolUse"].as_array_mut() {
+            list.insert(0, team::require_hook(&format!("{LOCAL_BIN_PATH};"), AGENT_COMMAND_PREFIX));
+        }
+    }
+    json
 }
 
-fn codex_hook_json() -> Value {
-    let run = hook_runner();
+fn codex_hook_json(shared: bool) -> Value {
+    let run = hook_runner(shared);
     let hook = |event: &str| json!({ "type": "command", "command": format!("{run}{AGENT_COMMAND_PREFIX}codex {event}"), "timeout": if event == "Stop" { 90 } else { 10 } });
     json!({
-        "PreToolUse":  [ { "matcher": "^(Bash|shell|apply_patch|Edit|Write)$", "hooks": [hook("PreToolUse")] } ],
+        "UserPromptSubmit": [ { "hooks": [hook("UserPromptSubmit")] } ],
+        "PreToolUse":  [ { "matcher": "^(Bash|shell|apply_patch|Edit|Write|mcp__.*)$", "hooks": [hook("PreToolUse")] } ],
         "PostToolUse": [ { "matcher": "^(Bash|shell|apply_patch|Edit|Write)$", "hooks": [hook("PostToolUse")] } ],
         "Stop":        [ { "hooks": [hook("Stop")] } ],
         "SubagentStart": [ { "hooks": [hook("SubagentStart")] } ],
@@ -374,7 +409,7 @@ fn codex_hook_json() -> Value {
 
 /// Commands an agent may run without a permission prompt. Reading and recording only: never
 /// `approve`, `bypass`, `key`, `init`, `uninstall` or `gate`, which stay a person's.
-const AGENT_ALLOWED: &[&str] = &["start", "prove", "finish", "brief", "verify", "policy", "doctor", "land"];
+const AGENT_ALLOWED: &[&str] = &["start", "prove", "finish", "brief", "verify", "policy", "doctor", "land", "census", "review", "ask", "memory", "handoff", "digest"];
 
 fn allowed_rules() -> Vec<String> {
     AGENT_ALLOWED.iter().flat_map(|c| [format!("Bash(use05 {c})"), format!("Bash(use05 {c} *)")]).collect()
@@ -462,9 +497,184 @@ fn agents_block() -> String {
          - When you are done, say what you did: `use05 finish --outcome \"<what you did>\"`. 05 runs the checks itself.\n\
          - If you are on a working branch (one you, your tool or the user made), `use05 land` moves it into its target when the gate allows it, and 05 cleans up the branch and worktree afterwards. Do not create branches just for 05.\n\
          - `use05 approve` and `use05 bypass` need the person: Touch ID or the approver passphrase, which agents do not have.\n\
-         - If `use05` is missing or says it is too old, stop and ask the user to install or upgrade it. Do not install it yourself.\n\
+         - If `use05` is missing or too old: in a cloud container, run `sh .05/bootstrap.sh`; on a person's machine, ask them to run it (Claude Code also runs it when a session starts). Install it no other way.\n\
          {BLOCK_END}\n"
     )
+}
+
+#[derive(Default)]
+struct Configured {
+    changed: Vec<String>,
+    gaps: Vec<String>,
+    notes: Vec<String>,
+}
+
+/// `asked` is `Some(true)` for `--scan`; `None` offers it to a person at a terminal.
+fn configure(top: &Path, state: &Path, asked: Option<bool>, with: Option<crate::cmd::scan::Agent>, person: bool) -> Result<Configured, String> {
+    use crate::cmd::scan;
+    let mut out = Configured::default();
+    let offered = asked.is_none();
+    if offered && (!person || std::env::var_os("USE05_NO_SCAN").is_some()) {
+        out.notes.push("`use05 init --scan` has your coding agent read the project and propose rules for it.".into());
+        return Ok(out);
+    }
+    let Some(agent) = scan::pick(with) else {
+        out.gaps.push("no coding agent found on PATH (claude or codex), so the project was not read".into());
+        return Ok(out);
+    };
+    let mut answers = crate::prompt::on_stdin(crate::ui::Ui::stderr());
+    if offered && answers.yes(&format!("Have {} read this project and propose its rules? (a few minutes, on your plan)", agent.name()), true) != Some(true) {
+        return Ok(out);
+    }
+    let path = top.join(POLICY_PATH);
+    let current = fs::read_to_string(&path).map_err(|e| format!("cannot read {POLICY_PATH}: {e}"))?;
+    eprintln!("{} is reading the project. This can take a few minutes.", agent.name());
+    let merged = match scan::ask(agent, top, &current).and_then(|proposal| scan::merge(&current, &proposal)) {
+        Ok(m) => m,
+        Err(e) => {
+            out.gaps.push(format!("the project was not configured from a scan: {e}"));
+            return Ok(out);
+        }
+    };
+    out.notes.extend(merged.left_out.iter().map(|l| format!("Proposed and left out: {l}")));
+    if merged.added.is_empty() {
+        out.notes.push(format!("{} proposed nothing the policy does not already say.", agent.name()));
+        return Ok(out);
+    }
+    if !person {
+        let waiting = scan::proposal_path(state);
+        fs::create_dir_all(state).and_then(|()| fs::write(&waiting, &merged.text)).map_err(|e| format!("cannot keep the proposal: {e}"))?;
+        out.gaps.push(format!("{} rule(s) are proposed and not in force: a person accepts them with `use05 init --scan` at a terminal (the proposed policy is in {})", merged.added.len(), waiting.display()));
+        return Ok(out);
+    }
+    eprintln!("\n{} proposes:", agent.name());
+    for line in &merged.added {
+        eprintln!("  {line}");
+    }
+    eprintln!("The checks and scans above are commands: accepting them runs each once to see that it works.");
+    if answers.yes("Add these rules?", false) != Some(true) {
+        out.notes.push("The proposed rules were not added.".into());
+        return Ok(out);
+    }
+    let (text, seen) = scan::try_out(top, &merged);
+    fs::write(&path, text).map_err(|e| format!("cannot write {POLICY_PATH}: {e}"))?;
+    out.changed.push(format!("added {} rule(s) {} proposed from the project to {POLICY_PATH}", merged.added.len(), agent.name()));
+    out.notes.extend(seen);
+    Ok(out)
+}
+
+/// The push check lives in `.git`, which a clone does not carry, so each clone installs its own.
+fn install_pre_push(top: &Path, manifest: &mut Manifest, changed: &mut Vec<String>, kept: &mut Vec<String>, gaps: &mut Vec<String>) {
+        // git pre-push
+        let hook = hooks_dir(top).join("pre-push");
+        let shown_hook = hook.strip_prefix(top).unwrap_or(&hook).display().to_string();
+        // What to write, and what to say about it; `None` leaves the hook as it is.
+        let current = fs::read_to_string(&hook).ok();
+        let write: Option<&str> = match &current {
+            None => Some("installed the git pre-push hook (advisory: `git push --no-verify` skips it)"),
+            Some(t) if t.contains(HOOK_MARK) => {
+                // 05's own earlier hook, untouched since init, does not run Git LFS's: update it.
+                let untouched = manifest.items.iter().any(|it| matches!(it, Item::File { path, sha256 } if *path == shown_hook && *sha256 == sha(t)));
+                if untouched && !t.contains(LFS_CALL) && repo_uses_lfs(top) {
+                    Some("updated the git pre-push hook so it runs Git LFS's upload step before 05's check")
+                } else {
+                    kept.push("the git pre-push hook is already installed".into());
+                    None
+                }
+            }
+            // Git LFS's own hook only uploads LFS files; 05's hook now does that first, then checks.
+            Some(t) if is_standard_lfs_hook(t) => Some("replaced Git LFS's own pre-push hook with 05's, which runs it first and then checks the push (`git lfs update` brings Git LFS's back after `use05 uninstall`)"),
+            Some(_) => {
+                gaps.push(format!("an existing pre-push hook at {} was left alone, so pushes are not checked by 05", hook.display()));
+                None
+            }
+        };
+        if let Some(said) = write {
+            let script = pre_push_script();
+            let written = fs::create_dir_all(hook.parent().expect("has parent")).and_then(|_| fs::write(&hook, &script));
+            match written {
+                Ok(()) => {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&hook, fs::Permissions::from_mode(0o755));
+                    manifest.items.retain(|it| !matches!(it, Item::File { path, .. } if *path == shown_hook));
+                    manifest.items.push(Item::File { path: shown_hook, sha256: sha(&script) });
+                    changed.push(said.into());
+                }
+                Err(e) => gaps.push(format!("could not install the pre-push hook: {e}")),
+            }
+        }
+}
+
+/// What makes the next clone come with 05: the committed install script, and the dependency
+/// where the project has a package list. Returns what was done and what was not.
+fn bring_along(top: &Path, manifest: &mut Manifest, person: bool) -> (Vec<String>, Vec<String>) {
+    use crate::cmd::team;
+    let (mut done, mut missing) = (Vec::new(), Vec::new());
+    let script = team::bootstrap_script();
+    if fs::read_to_string(top.join(team::BOOTSTRAP)).ok().as_deref() != Some(script.as_str()) {
+        match fs::create_dir_all(top.join(".05")).and_then(|()| fs::write(top.join(team::BOOTSTRAP), &script)) {
+            Ok(()) => {
+                manifest.items.retain(|i| !matches!(i, Item::File { path, .. } if path == team::BOOTSTRAP));
+                manifest.items.push(Item::File { path: team::BOOTSTRAP.into(), sha256: sha(&script) });
+                done.push(format!("wrote {}, which installs use05 {} on a clone that lacks it (Claude Code runs it at the start of a session; anyone else: sh {})", team::BOOTSTRAP, team::version(), team::BOOTSTRAP));
+            }
+            Err(e) => missing.push(format!("could not write {}: {e}", team::BOOTSTRAP)),
+        }
+    }
+    if let Some(command) = team::add_dependency(top) {
+        let shown = command.join(" ");
+        let yes = person && crate::prompt::on_stdin(crate::ui::Ui::stderr()).yes(&format!("Add 05 to this project's dev dependencies, so installing the project brings it? ({shown})"), true) == Some(true);
+        match yes.then(|| team::install_dependency(top, &command)) {
+            Some(Ok(())) => done.push("added @use05/cli to the project's dev dependencies; installing the project now installs 05 and sets the clone up".into()),
+            Some(Err(e)) => missing.push(format!("05 is not in the project's dependencies ({e}); run it yourself: {shown}")),
+            None => missing.push(format!("05 is not in the project's dependencies, so installing the project does not bring it: {shown}")),
+        }
+    }
+    if git::run(top, &["check-ignore", "-q", ".claude/settings.json"]).is_ok() {
+        missing.push(".claude/settings.json is ignored by git, so clones get no Claude Code hooks: take it out of .gitignore".into());
+    }
+    (done, missing)
+}
+
+/// `init --join`: a clone of a repository that already uses 05. Changes nothing that is committed.
+fn join(store: &Store) -> Report {
+    let top = store.dirs.top.clone();
+    let done = |headline: &str, rows: Vec<(String, String)>| {
+        let mut r = Report::error("init", "JOINED", headline.to_string(), None, 0);
+        r.outcome = "ready";
+        r.tone = Tone::Good;
+        r.rows = rows;
+        r
+    };
+    // A CI job installs the project too, and its gate is its own. A cloud container that runs the
+    // install script on purpose is set up even where it calls itself CI.
+    if std::env::var_os("CI").is_some() && std::env::var_os("USE05_BOOTSTRAP").is_none() {
+        return done("Nothing to set up in CI", Vec::new());
+    }
+    if store.state_dir().join(UNINSTALLED).exists() {
+        return done("05 was uninstalled from this clone, so nothing was set up (use05 init sets it up again)", Vec::new());
+    }
+    if let Err(e) = use05_core::policy::Policy::load_file(&top.join(POLICY_PATH)) {
+        return Report::from_core("init", e);
+    }
+    if !top.join(POLICY_PATH).exists() {
+        return Report::error("init", "NOT_SET_UP", "this repository does not use 05 yet".into(), Some("use05 init".into()), 6);
+    }
+    let mut manifest = load_manifest(store);
+    let (mut changed, mut kept, mut gaps) = (Vec::new(), Vec::new(), Vec::new());
+    match keys::ensure_local() {
+        Ok((_, true)) => changed.push("created this machine's signing key".to_string()),
+        Ok((_, false)) => {}
+        Err(e) => return Report::from_core("init", e),
+    }
+    install_pre_push(&top, &mut manifest, &mut changed, &mut kept, &mut gaps);
+    if let Err(e) = save_manifest(store, &manifest) {
+        return Report::error("init", "IO_ERROR", format!("could not record what was installed: {e}"), None, 4);
+    }
+    use05_core::repos::touch(&store.dirs);
+    let mut rows: Vec<(String, String)> = changed.iter().map(|c| ("changed".to_string(), c.clone())).collect();
+    rows.extend(gaps.iter().map(|g| ("not covered".to_string(), g.clone())));
+    done("This clone is set up with the repository's rules", rows)
 }
 
 pub fn run(args: Args) -> Report {
@@ -472,6 +682,14 @@ pub fn run(args: Args) -> Report {
         Ok(s) => s,
         Err(e) => return Report::from_core("init", e),
     };
+    if args.join {
+        return join(&store);
+    }
+    let _ = fs::remove_file(store.state_dir().join(UNINSTALLED));
+    // Hooks already kept to this checkout stay there: sharing them is asked for, not assumed.
+    let ours = |file: &str| fs::read_to_string(store.dirs.top.join(file)).is_ok_and(|t| t.contains(AGENT_COMMAND_PREFIX));
+    let kept_local = !args.share && ours(".claude/settings.local.json") && !ours(".claude/settings.json");
+    let args = Args { shared_hooks: args.shared_hooks && !kept_local, ..args };
     let top = store.dirs.top.clone();
     let mut manifest = load_manifest(&store);
     let mut changed: Vec<String> = Vec::new();
@@ -577,6 +795,21 @@ pub fn run(args: Args) -> Report {
         });
     }
 
+    // The rules for this project, read from the project by the agent that is already here. Before
+    // the hooks and role files below, which follow what the policy says.
+    // Offered only in the guided setup; asked for with `--scan`, a terminal is enough.
+    let at_terminal = (args.interactive || args.scan == Some(true)) && std::io::IsTerminal::is_terminal(&std::io::stdin()) && use05_core::tty::has_tty();
+    if args.scan != Some(false) {
+        match configure(&top, &store.state_dir(), args.scan, args.scan_with, at_terminal) {
+            Ok(said) => {
+                changed.extend(said.changed);
+                gaps.extend(said.gaps);
+                after.extend(said.notes);
+            }
+            Err(e) => return Report::error("init", "IO_ERROR", e, None, 4),
+        }
+    }
+
     // Agents' unsealed declarations wait in .05/inbox; git must never pick them up.
     let ignore = top.join(".05/.gitignore");
     if !ignore.exists() {
@@ -617,12 +850,17 @@ pub fn run(args: Args) -> Report {
         if has(".claude") {
             let file = if args.shared_hooks { ".claude/settings.json" } else { ".claude/settings.local.json" };
             let path = top.join(file);
-            match merge_agent_hooks(&path, &claude_hook_json(), &allowed_rules()) {
+            // Moving to the committed file: the same hooks twice would run twice.
+            if args.shared_hooks {
+                let _ = remove_agent_hooks(&top.join(".claude/settings.local.json"));
+                manifest.items.retain(|i| !matches!(i, Item::AgentHooks { path } if path == ".claude/settings.local.json"));
+            }
+            match merge_agent_hooks(&path, &claude_hook_json(args.shared_hooks), &allowed_rules()) {
                 Ok(()) => {
                     if !manifest.items.iter().any(|i| matches!(i, Item::AgentHooks { path } if path == file)) {
                         manifest.items.push(Item::AgentHooks { path: file.into() });
                     }
-                    changed.push(format!("installed Claude Code hooks in {file} (advisory: they fail open) and let the agent run start, prove, finish, brief and land without a prompt once you have trusted this folder in Claude Code (never approve or bypass){}", if args.shared_hooks { "; commit it, so every checkout and cloud session runs under 05" } else { "" }));
+                    changed.push(format!("installed Claude Code hooks in {file} (advisory: they fail open) and let the agent run start, prove, finish, brief and land without a prompt once you have trusted this folder in Claude Code (never approve or bypass){}", if args.shared_hooks { "; commit it, so every clone and cloud session runs under 05" } else { "" }));
                 }
                 Err(e) => gaps.push(format!("Claude Code hooks not installed: {e}")),
             }
@@ -632,7 +870,7 @@ pub fn run(args: Args) -> Report {
         // Codex
         if has(".codex") {
             let path = top.join(".codex/hooks.json");
-            match merge_agent_hooks(&path, &codex_hook_json(), &[]) {
+            match merge_agent_hooks(&path, &codex_hook_json(args.shared_hooks), &[]) {
                 Ok(()) => {
                     if !manifest.items.iter().any(|i| matches!(i, Item::AgentHooks { path } if path.ends_with("hooks.json"))) {
                         manifest.items.push(Item::AgentHooks { path: ".codex/hooks.json".into() });
@@ -644,44 +882,16 @@ pub fn run(args: Args) -> Report {
         } else {
             gaps.push("Codex not detected, so no Codex hooks".into());
         }
-        // git pre-push
-        let hook = hooks_dir(&top).join("pre-push");
-        let shown_hook = hook.strip_prefix(&top).unwrap_or(&hook).display().to_string();
-        // What to write, and what to say about it; `None` leaves the hook as it is.
-        let current = fs::read_to_string(&hook).ok();
-        let write: Option<&str> = match &current {
-            None => Some("installed the git pre-push hook (advisory: `git push --no-verify` skips it)"),
-            Some(t) if t.contains(HOOK_MARK) => {
-                // 05's own earlier hook, untouched since init, does not run Git LFS's: update it.
-                let untouched = manifest.items.iter().any(|it| matches!(it, Item::File { path, sha256 } if *path == shown_hook && *sha256 == sha(t)));
-                if untouched && !t.contains(LFS_CALL) && repo_uses_lfs(&top) {
-                    Some("updated the git pre-push hook so it runs Git LFS's upload step before 05's check")
-                } else {
-                    kept.push("the git pre-push hook is already installed".into());
-                    None
-                }
-            }
-            // Git LFS's own hook only uploads LFS files; 05's hook now does that first, then checks.
-            Some(t) if is_standard_lfs_hook(t) => Some("replaced Git LFS's own pre-push hook with 05's, which runs it first and then checks the push (`git lfs update` brings Git LFS's back after `use05 uninstall`)"),
-            Some(_) => {
-                gaps.push(format!("an existing pre-push hook at {} was left alone, so pushes are not checked by 05", hook.display()));
-                None
-            }
-        };
-        if let Some(said) = write {
-            let script = pre_push_script();
-            let written = fs::create_dir_all(hook.parent().expect("has parent")).and_then(|_| fs::write(&hook, &script));
-            match written {
-                Ok(()) => {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&hook, fs::Permissions::from_mode(0o755));
-                    manifest.items.retain(|it| !matches!(it, Item::File { path, .. } if *path == shown_hook));
-                    manifest.items.push(Item::File { path: shown_hook, sha256: sha(&script) });
-                    changed.push(said.into());
-                }
-                Err(e) => gaps.push(format!("could not install the pre-push hook: {e}")),
-            }
-        }
+        install_pre_push(&top, &mut manifest, &mut changed, &mut kept, &mut gaps);
+    }
+
+    if kept_local && !args.no_hooks {
+        gaps.push("your hooks are kept to this checkout, so a clone gets none: `use05 init --shared-hooks` shares them".into());
+    }
+    if args.shared_hooks && !args.no_hooks {
+        let (done, missing) = bring_along(&top, &mut manifest, person);
+        changed.extend(done);
+        gaps.extend(missing);
     }
 
     // AGENTS.md
@@ -698,6 +908,28 @@ pub fn run(args: Args) -> Report {
                     changed.push("added a short 05 block to AGENTS.md for agents to read".into());
                 }
                 Err(e) => gaps.push(format!("could not update AGENTS.md: {e}")),
+            }
+        }
+    }
+
+    // The checking roles and specialists, where the policy asks for their sign-off.
+    let written = use05_core::policy::Policy::load_file(&top.join(use05_core::policy::POLICY_PATH)).ok().flatten();
+    if let Some(policy) = written.filter(|p| !args.no_hooks && (p.done.verify || !p.review.is_empty())) {
+        let dir = top.join(".claude/agents");
+        let mut roles: Vec<(&str, String)> = if policy.done.verify { crate::cmd::roles::definitions().into_iter().collect() } else { Vec::new() };
+        roles.extend(use05_core::policy::SPECIALISTS.iter().filter(|s| policy.review.iter().any(|r| r.role == **s)).filter_map(|s| crate::cmd::roles::specialist(s).map(|body| (*s, body))));
+        for (role, body) in roles {
+            let name = format!(".claude/agents/05-{role}.md");
+            if top.join(&name).exists() {
+                kept.push(format!("{name} is already there"));
+                continue;
+            }
+            match fs::create_dir_all(&dir).and_then(|()| fs::write(top.join(&name), &body)) {
+                Ok(()) => {
+                    changed.push(format!("wrote {name}, the {role} subagent"));
+                    manifest.items.push(Item::File { path: name, sha256: sha(&body) });
+                }
+                Err(e) => gaps.push(format!("could not write {name}: {e}")),
             }
         }
     }
@@ -804,7 +1036,7 @@ pub fn run(args: Args) -> Report {
 /// What `init` wrote for everyone that is not committed yet, as `git add` arguments.
 fn uncommitted_setup(top: &Path) -> Option<String> {
     let workflows = host::all().into_iter().flat_map(|h| h.workflows()).map(|(rel, _)| rel.display().to_string());
-    let paths: Vec<String> = [".05", ".codex", "AGENTS.md", ".claude/settings.json"]
+    let paths: Vec<String> = [".05", ".codex", "AGENTS.md", ".claude/settings.json", ".claude/agents"]
         .into_iter()
         .map(str::to_string)
         .chain(workflows)
@@ -823,7 +1055,11 @@ pub fn uninstall(repo: &Path) -> Report {
     if manifest.items.is_empty() {
         return Report { command: "uninstall", outcome: "nothing", code: "NOTHING_TO_UNINSTALL", tone: Tone::Plain, headline: "Nothing to uninstall: 05 recorded no changes in this repository".into(), rows: vec![], notes: vec![], next: None, excerpt: vec![], details: Value::Null, exit: 0 };
     }
+    let _ = fs::create_dir_all(store.state_dir()).and_then(|()| fs::write(store.state_dir().join(UNINSTALLED), ""));
     let mut rows: Vec<(String, String)> = Vec::new();
+    if fs::read_to_string(top.join("package.json")).is_ok_and(|t| t.contains("@use05/cli")) {
+        rows.push(("left".into(), "package.json still depends on @use05/cli and runs it after installing: remove both with your package manager".into()));
+    }
     for item in &manifest.items {
         match item {
             Item::File { path, sha256 } => {
@@ -894,8 +1130,8 @@ mod event_tests {
     fn the_events_listed_are_the_events_installed() {
         let names = |v: Value| v.as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>();
         let listed = |l: &[&str]| l.iter().map(|e| e.to_string()).collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(names(claude_hook_json()), listed(CLAUDE_EVENTS));
-        assert_eq!(names(codex_hook_json()), listed(CODEX_EVENTS));
+        assert_eq!(names(claude_hook_json(false)), listed(CLAUDE_EVENTS));
+        assert_eq!(names(codex_hook_json(false)), listed(CODEX_EVENTS));
     }
 
     #[test]
@@ -903,7 +1139,7 @@ mod event_tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(missing_hook_events(dir.path()).is_empty(), "no hooks, nothing to compare");
         let file = dir.path().join(".claude/settings.local.json");
-        merge_agent_hooks(&file, &claude_hook_json(), &[]).unwrap();
+        merge_agent_hooks(&file, &claude_hook_json(false), &[]).unwrap();
         assert!(missing_hook_events(dir.path()).is_empty());
         let old = fs::read_to_string(&file).unwrap().replace("claude-code SubagentStart", "claude-code SomethingElse");
         fs::write(&file, old).unwrap();

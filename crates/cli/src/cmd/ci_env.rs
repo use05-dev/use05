@@ -198,6 +198,7 @@ pub fn judge(repo: &Path, top: &Path, policy: &Policy, trust: &Trust, env: &Envi
                 finished: Some(p.created.clone()),
                 session: None,
                 sealed: None,
+                first_declared: None,
                 revisions: Vec::new(),
                 request: None,
                 head: Some(head.to_string()),

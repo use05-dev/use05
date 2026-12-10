@@ -63,6 +63,14 @@ pub fn summary(brief: &Value) -> Value {
         "outside_scope": strings(&b["outside_scope"], 200),
         "outside_scope_areas": each(&b["outside_scope_areas"], &["name", "files", "added", "removed"], 12),
         "session": pick(&b["session"], &["minutes", "turns", "tool_calls", "edits", "files_touched", "first", "last", "approvals", "bypasses", "refused", "subagents"]),
+        // What the task promised and who has looked (D104, D105). The reviewers' notes stay here:
+        // they are an agent's words.
+        "contract": {
+            "class": card["class"],
+            "criteria": each(&card["criteria"], &["id", "check"], 20),
+            "census": strings(&card["census"], 20),
+            "signed_off": each(&gate["signed_off"], &["role", "pass"], 4),
+        },
         // How much the decision rests on (D101): counts and 05's own words, no paths. Empty from a
         // 05 that does not print it.
         "assurance": pick(&b["assurance"], &["checks_required", "passed", "failed", "missing", "stale", "not_accepted", "not_required", "evidence", "local_only", "tests_changed", "behaviour", "enforcement", "summary", "test_origin"]),

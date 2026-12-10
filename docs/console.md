@@ -18,6 +18,8 @@ It is optional: everything else in 05 works without it. There is no hosted versi
 - [When something is stuck](#when-something-is-stuck)
 - [Commands](#commands)
 
+The console is optional. Without it you approve in the agent session (`05 approve <code>`, which Claude Code's and Codex's remote control carry) or at a terminal with Touch ID or your passphrase. The console adds approvals signed with a passkey from your phone, and one view across your machines.
+
 ## What it can and cannot do
 
 **What you see.** **Home** is one pane: what needs you first (approvals your machines asked for, work held for a person even when no approval was asked yet, testing sign-offs a push waits for), then what is working now, then what finished lately, with your repositories and machines in a line each. Every row says when the work last changed on its machine, not when it was last sent here, and work already in the landing branch reads **Landed** and never asks for you. Work untouched for a week is marked as looking abandoned. **Activity** is everything your machines reported. **Repositories** shows each repository with its tasks, its policy and CI's latest verdict. A task's page shows the plan, the files touched (names only), what 05 found, the checks, and what you can do about it. Under its verdict is the brief's checks line, as the machine worked it out (for example "Checks: none required; behaviour not verified"; see [What the checks line means](guide.md#what-the-checks-line-means)); work reported by an older 05 has none. **Machines** lists your machines and passkeys, and makes tokens for cloud sessions and CI.
@@ -150,7 +152,7 @@ and `ALERT_FROM`, an address on that domain. Then, under **Settings**, set your 
 
 ## Cloud sessions and CI
 
-**Claude Code cloud sessions.** For 05 to hold work done in a cloud session, its hooks travel with the repository: run `use05 init --shared-hooks` and commit `.claude/settings.json`. Under **Machines**, **Cloud sessions and CI**, make a token for one repository and store it in the Claude Code cloud environment as `USE05_SESSION`. In a cloud session (and only there) the first hook installs this version of 05 when the session lacks it, and reports to your console with `use05-cloud session`.
+**Claude Code cloud sessions.** For 05 to hold work done in a cloud session, its hooks travel with the repository: run `use05 init` and commit what it wrote, including `.claude/settings.json`. Under **Machines**, **Cloud sessions and CI**, make a token for one repository and store it in the Claude Code cloud environment as `USE05_SESSION`. In a cloud session (and only there) the first hook installs this version of 05 when the session lacks it, and reports to your console with `use05-cloud session`.
 
 A session's token reports for that one repository, as you, and is sent nothing to run. What it reports shows as coming from the cloud session and never replaces what a machine paired at a terminal reported. The agent can read the token, so treat what a session reports as the session's word. Codex cloud runs its agent offline by default; there, the work's receipts travel in the repository and CI reports for it.
 

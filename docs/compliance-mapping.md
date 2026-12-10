@@ -19,11 +19,11 @@ The guide closest to what 05 does. Quotes are from the guide.
 | Logs of "approvals" | Approvals and rejections are signed receipts bound to the exact tree or intent and to the policy in force; break-glass bypasses are signed and shown in the brief | met |
 | Clear agent IDs | Each declaration records the agent kind, its session and, when the agent's hook gives it, the model (D71). They come from the agent's own hook and session, not from a separate identity system | partly met |
 | A named human accountable for each agent, with a delegate | The owner is the holder of an approver key, recorded with the declaration and confirmed by that key's signed approval. Delegates are not modelled | partly met |
-| A review or confirmation step before actions that change state | Protected paths and risky areas need a person's signed approval of the plan or the outcome; the gate holds the change at push and in CI. Hooks deny edits to protected paths without an approved plan | met for changes to the repository; n/a for other systems |
+| A review or confirmation step before actions that change state | Protected paths and risky areas need a person's approval of the plan or the outcome; the gate holds the change at push and in CI. A signed approval is what CI counts; the optional reply in the agent session is unsigned and local, so set `[approvals] session = false` where signed approval is required. Hooks deny edits to locked paths and to 05's own rules (to every protected path under `[intent] mode = "always"`); other protected changes wait at the gate for a person's approval | met for changes to the repository; n/a for other systems |
 | Bounded autonomy: limits on data, tools, permissions and scope | The declared scope reserves an area; edits outside it, to protected paths or into another agent's area are flagged or blocked by policy. Tool permissions themselves belong to the agent's own settings | partly met |
 | A kill switch "outside the agent" | Not provided. The agent's own controls stop it | not met |
 | Reversibility: versioning, undo | Every change is in git; the brief gives the undo command; landing is fast-forward only and 05 never force-updates a branch | met |
-| Reassess controls when tools, data, permissions or scope change | A changed declaration voids its approval (`INTENT_CHANGED`); a change to 05's own rules needs a person (`PROTECTED_PATH`) | partly met |
+| Reassess controls when tools, data, permissions or scope change | With `[intent] mode = "always"` a changed declaration voids its approval (`INTENT_CHANGED`); otherwise a person approves the finished change; a change to 05's own rules needs a person (`PROTECTED_PATH`) | partly met |
 
 ## Directive on Automated Decision-Making
 

@@ -451,7 +451,7 @@ fn ci(args: &Args) -> ExitCode {
 /// Gate the change and print the brief; the exit code and the status line.
 fn ci_gate(args: &Args, host: &dyn Host, event: &host::CiEvent) -> (u8, String) {
     let fail = |r: Report| {
-        crate::report::emit(&r, args.json);
+        let _ = crate::report::emit(&r, args.json);
         (r.exit, format!("05 could not gate this change ({})", r.code))
     };
     if std::env::var("USE05_RUNNER_KEY").is_err() {

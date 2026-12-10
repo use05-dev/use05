@@ -61,9 +61,25 @@ pub struct Reservation {
     pub author: String,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
+    /// When it first declared: who came first keeps the area.
+    #[serde(skip)]
+    pub since: u128,
+}
+
+/// When a task first declared what it would do, in nanoseconds.
+pub fn declared_at(task: &crate::task::Task) -> u128 {
+    let first = task.revisions.first().map(|r| r.sealed.as_str()).or(task.sealed.as_deref());
+    task.first_declared.or_else(|| first.and_then(crate::time::parse_rfc3339).map(|s| u128::from(s) * 1_000_000_000)).unwrap_or(u128::MAX)
 }
 
 impl Reservation {
+    /// Does this one give way to `task`'s claim on `path`? Two agents told to wait for each other
+    /// would both wait for ever, so the first to declare an area keeps it.
+    pub fn yields_to(&self, task: &crate::task::Task, path: &str) -> bool {
+        let claims = task.intent.as_ref().is_some_and(|c| c.has_scope() && c.allows(path));
+        claims && (declared_at(task), task.id.as_str()) < (self.since, self.task.as_str())
+    }
+
     /// How an agent is told about it.
     pub fn describe(&self, area: &str) -> String {
         format!("{area} is being worked on by task {} ({}): {}", self.task, self.author.trim_start_matches("agent:"), self.title)
@@ -81,7 +97,7 @@ pub fn reservations(store: &Store, own_task: &str, idle_secs: u64, now: u64) -> 
             let card = t.intent.as_ref().filter(|c| c.has_scope())?;
             let sealed = t.sealed.as_deref().and_then(crate::time::parse_rfc3339).unwrap_or(0);
             let last = sealed.max(log::last_activity(&state, &t.id));
-            (now.saturating_sub(last) <= idle_secs).then(|| Reservation { task: t.id.clone(), title: t.title.clone(), author: t.author.clone(), include: card.scope.include.clone(), exclude: card.scope.exclude.clone() })
+            (now.saturating_sub(last) <= idle_secs).then(|| Reservation { since: declared_at(&t), task: t.id.clone(), title: t.title.clone(), author: t.author.clone(), include: card.scope.include.clone(), exclude: card.scope.exclude.clone() })
         })
         .collect()
 }
@@ -255,7 +271,7 @@ mod tests {
 
     #[test]
     fn overlapping_scopes_and_paths_inside_a_reservation_are_found() {
-        let res = vec![Reservation { task: "t1".into(), title: "x".into(), author: "agent:codex".into(), include: vec!["src/payments/**".into()], exclude: vec!["src/payments/ledger/**".into()] }];
+        let res = vec![Reservation { since: 0, task: "t1".into(), title: "x".into(), author: "agent:codex".into(), include: vec!["src/payments/**".into()], exclude: vec!["src/payments/ledger/**".into()] }];
         assert_eq!(conflicts(&res, &["src/payments/retry/**".to_string()]).len(), 1);
         assert!(conflicts(&res, &["docs/**".to_string()]).is_empty());
         assert!(reserved(&res, "src/payments/a.rs").is_some());

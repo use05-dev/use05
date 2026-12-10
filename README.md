@@ -11,7 +11,7 @@
 
 <p align="center">
   Agents declare a plan. 05 holds them to it, checks the result on the exact code and signs the evidence.<br>
-  You approve by exception, at your terminal or from your phone.
+  You approve by exception: in the chat, at your terminal or from your phone.
 </p>
 
 <p align="center">
@@ -38,10 +38,13 @@ An agent can write fifty thousand lines in an afternoon. Nobody can review that,
 ## What you get
 
 - **Agents held to their plan.** Each agent declares what it will do and where before its first edit. 05 seals that plan where the agent cannot change it, and the agent's hooks refuse what your rules forbid.
-- **Evidence, not "tests pass".** Your checks run on the exact files, and the result is signed as a receipt anyone can verify offline. No model judges anything; the gate is fixed rules.
+- **Evidence, not "tests pass".** Your checks run on the exact files, and the result is signed as a receipt anyone can verify offline. No model passes a change; the gate is fixed rules.
+- **Done is checked, not claimed.** A task can say how done is shown. An agent that stops with work missing, tests skipped, TODOs left or a feature switched off is sent back with what to fix. Optional checking agents can hold work back, never pass it.
+- **Rules from your own project.** `use05 init --scan` has your coding agent read it and propose checks, design and code rules and inventories; you accept them. Commit the setup and every clone gets it.
+- **Keeps going while you are away.** Questions are queued without stopping the rest, with a digest, project memory and handoff. Control which skills and connector tools agents may use.
 - **One page instead of the diff.** The brief compares the plan with what changed and what was proved. A 500-file build still fits on one page.
 - **Several agents, one codebase.** Each claims an area; a clash is caught at the plan and at every edit, and changes land one at a time.
-- **Approve from your phone.** Run your own console: see every agent's work, approve with a passkey, sign off that you tested a change, throw away abandoned work. Self-hosted, one container, encrypted end to end.
+- **Approve where you are.** Reply `05 approve <code>` in the agent session, remote control included (weaker than a signature, and 05 says so). Or run your own console: see every agent's work, approve with a passkey, sign off that you tested a change, throw away abandoned work. Self-hosted, one container, encrypted end to end.
 - **Your rules, honestly enforced.** Protected, locked and append-only paths, testing before a push, an organisation floor. Hooks are advisory, a required CI check enforces, and 05 says which is which.
 
 It works with the agents you already run (Claude Code, Codex, and any agent with hooks). It is not an agent, not a code reviewer powered by a model, not a Git host. Free and open source; everything runs on your machine, with no account and no telemetry.
@@ -62,9 +65,10 @@ It works with the agents you already run (Claude Code, Codex, and any agent with
 curl -fsSL https://use05.dev/install.sh | sh        # or: npm install -g @use05/cli
 cd your-repo
 use05 init                                          # a few questions; makes your approval key (Touch ID on a Mac) and commits the setup
+use05 init --scan                                   # optional: your coding agent proposes this project's rules
 ```
 
-Then work with Claude Code or Codex as you do now. When an agent stops, 05 tells you in the agent's window where the work stands. Work that matches its plan and passes its checks lands on its own when you work alone; nothing to read means nothing to do. When a change needs you:
+Then work with Claude Code or Codex as you do now. When an agent stops, 05 tells you in the agent's window where the work stands. Work that matches its plan and passes its checks lands on its own when you work alone; nothing to read means nothing to do. When a change needs you, the agent asks in the session and you reply with the code it shows, or:
 
 ```sh
 use05 approve                 # one page of why, then Touch ID or your passphrase; it lands and offers to push

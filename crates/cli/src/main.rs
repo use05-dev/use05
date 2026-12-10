@@ -56,6 +56,24 @@ enum Cmd {
     Policy(PolicyCli),
     /// Check this setup and say how strongly each control is enforced
     Doctor(DoctorCli),
+    /// What a task must cover, listed by a tool; mark each item done or exempt
+    Census(CensusCli),
+    /// A verifier's or reviewer's sign-off of the finished tree, or its block
+    Review(ReviewCli),
+    /// Queue a decision for a person and carry on with what it does not block
+    Ask(AskCli),
+    /// Stable facts about this project, committed with it and told to each new session
+    Memory(MemoryCli),
+    /// Where the current task stands, for whoever carries it on
+    Handoff(Plain),
+    /// What finished, what waits for you and what was assumed
+    Digest(DigestCli),
+    /// The skills agents here may use, must use, and pinned copies of them
+    Skills(SkillsCli),
+    /// Connectors: what is configured, what is allowed, what was called
+    Mcp(McpCli),
+    /// Write a platform adapter into the project: web, process, ios, android or cloud
+    Adapter(AdapterCli),
     /// Break glass: let one exact tree through a block, for a stated reason. Logged.
     Bypass(BypassCli),
 
@@ -96,16 +114,36 @@ struct Common {
 
 #[derive(Args)]
 struct InitCli {
+    /// Only write 05's hooks and subagents as a Claude Code plugin into this folder
+    #[arg(long, value_name = "DIR")]
+    plugin: Option<PathBuf>,
+    /// Only print what an administrator puts in Claude Code's managed settings
+    #[arg(long)]
+    managed_settings: bool,
+    /// Have your coding agent read the project and propose its rules; you accept them
+    #[arg(long, conflicts_with = "no_scan")]
+    scan: bool,
+    /// Do not offer that
+    #[arg(long)]
+    no_scan: bool,
+    /// The agent that reads it, instead of the first one installed
+    #[arg(long, value_name = "AGENT", value_parser = ["claude", "codex"], requires = "scan")]
+    scan_with: Option<String>,
     /// Also write a CI workflow ("github")
     #[arg(long, value_name = "HOST")]
     ci: Option<String>,
     /// Do not install agent hooks or the git pre-push hook
     #[arg(long)]
     no_hooks: bool,
-    /// Write Claude Code's hooks to .claude/settings.json, which you commit, so every checkout and
-    /// every cloud agent session runs under 05 (default: .claude/settings.local.json, this checkout only)
-    #[arg(long, conflicts_with = "no_hooks")]
+    /// Keep the hooks to this checkout: nothing is committed that gives a clone 05
+    #[arg(long)]
+    this_checkout_only: bool,
+    /// Hooks in .claude/settings.json, which you commit (the default for a new setup)
+    #[arg(long, conflicts_with_all = ["no_hooks", "this_checkout_only"])]
     shared_hooks: bool,
+    /// Set up a clone of a repository that already uses 05; changes nothing that is committed
+    #[arg(long)]
+    join: bool,
     /// Do not touch AGENTS.md
     #[arg(long)]
     no_agents_md: bool,
@@ -126,6 +164,67 @@ struct InitCli {
     envs: Vec<String>,
     #[command(flatten)]
     common: Common,
+}
+
+#[derive(Args)]
+struct ReviewCli {
+    /// Review the task's analysis instead of the finished tree
+    #[arg(long)]
+    analysis: bool,
+    /// Which role is speaking: verifier, reviewer, ui, perf, db, cloud or security
+    #[arg(long = "as", value_name = "ROLE")]
+    role: String,
+    /// Sign off
+    #[arg(long, conflicts_with = "block", required_unless_present = "block")]
+    pass: bool,
+    /// Hold the work back
+    #[arg(long)]
+    block: bool,
+    /// What you looked at and saw
+    #[arg(long)]
+    note: Option<String>,
+    #[command(flatten)]
+    common: Common,
+}
+
+#[derive(Args)]
+struct CensusCli {
+    #[command(subcommand)]
+    action: Option<CensusCmd>,
+    #[command(flatten)]
+    common: Common,
+}
+
+#[derive(Subcommand)]
+enum CensusCmd {
+    /// Say which items are being worked on now (they stay open)
+    Start {
+        name: String,
+        #[arg(required = true)]
+        items: Vec<String>,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Mark items done, naming the check or criterion that covers them
+    Done {
+        name: String,
+        #[arg(required = true)]
+        items: Vec<String>,
+        #[arg(long, value_name = "CHECK")]
+        by: String,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Mark items out of scope, with why; a person approves exemptions
+    Exempt {
+        name: String,
+        #[arg(required = true)]
+        items: Vec<String>,
+        #[arg(long)]
+        reason: String,
+        #[command(flatten)]
+        common: Common,
+    },
 }
 
 #[derive(Args)]
@@ -150,6 +249,18 @@ struct StartCli {
     /// Read the intent card from a TOML file instead
     #[arg(long, value_name = "FILE")]
     card: Option<PathBuf>,
+    /// What kind of task: feature, bugfix, refactor, audit-fix, behavior-change, perf, infra or small
+    #[arg(long, value_name = "CLASS")]
+    class: Option<String>,
+    /// How done is shown: a command that passes only when what was asked for is there (repeatable)
+    #[arg(long = "criterion", value_name = "COMMAND")]
+    criterion: Vec<String>,
+    /// An inventory from the policy that the task must cover (repeatable)
+    #[arg(long = "census", value_name = "NAME")]
+    census: Vec<String>,
+    /// The file a perf or audit-fix task writes its analysis in
+    #[arg(long, value_name = "FILE")]
+    analysis: Option<String>,
     /// A hotfix: start from this environment's branch on origin, and land there (a person approves it)
     #[arg(long, value_name = "ENV")]
     hotfix: Option<String>,
@@ -204,6 +315,9 @@ struct BriefCli {
     /// measured and judged as approve --rev signs it
     #[arg(long, value_name = "REVISION", conflicts_with_all = ["tree", "task"])]
     rev: Option<String>,
+    /// Write the task's evidence (verdict, plan, ledger, actions, proof files) into a folder
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["rev", "promote"])]
+    bundle: Option<PathBuf>,
     /// A promotion into this environment instead: what moves, each rule's result, who must sign
     #[arg(long, value_name = "ENV", conflicts_with_all = ["tree", "task", "rev", "fetch"])]
     promote: Option<String>,
@@ -327,6 +441,12 @@ struct PolicyCli {
 
 #[derive(Subcommand)]
 enum PolicyCmd {
+    /// What the policy says of one action: a command, a tool name or a path
+    Check {
+        action: String,
+        #[command(flatten)]
+        common: Common,
+    },
     /// Set one setting: use05 policy set testing.local required
     Set {
         /// The setting, as `section.key` (see `use05 policy`)
@@ -367,7 +487,107 @@ enum PolicyCmd {
 }
 
 #[derive(Args)]
+struct Plain {
+    #[command(flatten)]
+    common: Common,
+}
+
+#[derive(Args)]
+struct AskCli {
+    /// The question, as you would put it to the person
+    question: Option<String>,
+    /// What you would do, so that one word answers it
+    #[arg(long, value_name = "TEXT")]
+    recommend: Option<String>,
+    /// A census item that waits on the answer, as "census: item" (repeatable)
+    #[arg(long = "blocks", value_name = "ITEM")]
+    blocks: Vec<String>,
+    /// Answer question NUMBER (a person, at a terminal); the answer follows
+    #[arg(long, value_name = "NUMBER")]
+    answer: Option<u32>,
+    #[command(flatten)]
+    common: Common,
+}
+
+#[derive(Args)]
+struct MemoryCli {
+    #[command(subcommand)]
+    action: Option<MemoryCmd>,
+    #[command(flatten)]
+    common: Common,
+}
+
+#[derive(Subcommand)]
+enum MemoryCmd {
+    /// Remember one fact
+    Add { fact: String },
+}
+
+#[derive(Args)]
+struct DigestCli {
+    /// How far back to look
+    #[arg(long, default_value_t = 24)]
+    hours: u64,
+    #[command(flatten)]
+    common: Common,
+}
+
+#[derive(Args)]
+struct SkillsCli {
+    #[command(subcommand)]
+    action: Option<SkillsCmd>,
+    #[command(flatten)]
+    common: Common,
+}
+
+#[derive(Subcommand)]
+enum SkillsCmd {
+    /// Copy a skill into the project from a folder or git URL, to read and pin (a person)
+    Add {
+        source: String,
+        /// The git revision to take
+        #[arg(long)]
+        rev: Option<String>,
+    },
+}
+
+#[derive(Args)]
+struct McpCli {
+    #[command(subcommand)]
+    action: Option<McpCmd>,
+    #[command(flatten)]
+    common: Common,
+}
+
+#[derive(Subcommand)]
+enum McpCmd {
+    /// Every connector call recorded on this machine
+    Audit,
+    /// Run a stdio connector behind the policy: put this in your connector's command
+    Proxy {
+        /// The server's name, as the rules call it
+        name: String,
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+}
+
+#[derive(Args)]
+struct AdapterCli {
+    /// web, process, ios, android or cloud
+    kind: String,
+    #[command(flatten)]
+    common: Common,
+}
+
+#[derive(Args)]
 struct DoctorCli {
+    /// Break each guard on purpose and see that it holds
+    #[arg(long)]
+    self_test: bool,
+    /// What 05 has held back here, counted from this machine's records
+    #[arg(long)]
+    stats: bool,
     #[command(flatten)]
     common: Common,
 }
@@ -542,13 +762,17 @@ fn main() -> ExitCode {
     };
 
     match command {
+        Cmd::Init(a) if a.plugin.is_some() => emit(&cmd::setup_extras::plugin(a.plugin.as_deref().unwrap_or(std::path::Path::new("."))), a.common.json),
+        Cmd::Init(a) if a.managed_settings => emit(&cmd::setup_extras::managed(a.common.repo), a.common.json),
         Cmd::Init(a) => {
             let flags = match setup_flags(a.team.as_deref(), a.target, &a.envs) {
                 Ok(f) => f,
                 Err(e) => return emit(&report::Report::error("init", "USAGE", e, None, 6), a.common.json),
             };
             let interactive = a.guided || (!a.defaults && terminal());
-            emit(&cmd::init::run(cmd::init::Args { ci: a.ci, no_hooks: a.no_hooks, shared_hooks: a.shared_hooks, no_agents_md: a.no_agents_md, repo: a.common.repo, interactive, flags }), a.common.json)
+            let scan = if a.no_scan { Some(false) } else { a.scan.then_some(true) };
+            let scan_with = a.scan_with.as_deref().and_then(cmd::scan::Agent::parse);
+            emit(&cmd::init::run(cmd::init::Args { ci: a.ci, no_hooks: a.no_hooks, shared_hooks: a.shared_hooks || !a.this_checkout_only, share: a.shared_hooks, join: a.join, no_agents_md: a.no_agents_md, repo: a.common.repo, interactive, flags, scan, scan_with }), a.common.json)
         }
         Cmd::Start(a) => emit(
             &cmd::start::run(cmd::start::Args {
@@ -559,12 +783,27 @@ fn main() -> ExitCode {
                 check: a.check,
                 no_new_deps: a.no_new_deps,
                 card: a.card,
+                class: a.class,
+                census: a.census,
+                criterion: a.criterion,
+                analysis: a.analysis,
                 hotfix: a.hotfix,
                 session: a.session,
                 repo: a.common.repo,
             }),
             a.common.json,
         ),
+        Cmd::Census(a) => {
+            use cmd::census::{Action, run};
+            let (action, common) = match a.action {
+                None => (Action::List { name: None }, a.common),
+                Some(CensusCmd::Start { name, items, common }) => (Action::Start { name, items }, common),
+                Some(CensusCmd::Done { name, items, by, common }) => (Action::Done { name, items, by }, common),
+                Some(CensusCmd::Exempt { name, items, reason, common }) => (Action::Exempt { name, items, reason }, common),
+            };
+            emit(&run(action, common.repo), common.json)
+        }
+        Cmd::Review(a) => emit(&cmd::review::run(&a.role, a.pass && !a.block, a.note.as_deref().unwrap_or(""), a.analysis, a.common.repo), a.common.json),
         Cmd::Prove(a) => emit(
             &cmd::prove::run(cmd::prove::Args {
                 names: a.names,
@@ -582,6 +821,7 @@ fn main() -> ExitCode {
             }),
             a.common.json,
         ),
+        Cmd::Brief(a) if a.bundle.is_some() => emit(&cmd::setup_extras::bundle(a.bundle.as_deref().unwrap_or(std::path::Path::new(".")), a.task.as_deref(), a.common.repo), a.common.json),
         Cmd::Brief(a) if a.promote.is_some() => cmd::brief::run_promote(&a.common.repo, a.promote.as_deref().unwrap_or_default(), a.common.json),
         Cmd::Brief(a) => cmd::brief::run(&a.common.repo, a.task.as_deref(), a.tree.as_deref(), a.rev.as_deref(), a.fetch, a.common.json),
         Cmd::Approve(a) => emit(
@@ -615,6 +855,7 @@ fn main() -> ExitCode {
         ),
         Cmd::Verify(a) => emit(&cmd::verify::run(cmd::verify::Args { receipt: a.receipt, key: a.key, tree: a.tree, repo: a.common.repo }), a.common.json),
         Cmd::Policy(a) => match a.action {
+            Some(PolicyCmd::Check { action, common }) => emit(&cmd::capability::check(&action, common.repo), common.json),
             Some(PolicyCmd::OrgSign { floor, org, key, out }) => emit(&cmd::policy::org_sign(&floor, &org, &key, &out), a.common.json),
             Some(PolicyCmd::Set { setting, value, common }) => emit(&cmd::policy::one_rule(&common.repo, use05_policy_edit::edit::Op::Set, &setting, &value), common.json),
             Some(PolicyCmd::Add { setting, value, common }) => emit(&cmd::policy::one_rule(&common.repo, use05_policy_edit::edit::Op::Add, &setting, &value), common.json),
@@ -628,6 +869,26 @@ fn main() -> ExitCode {
             }
             None => emit(&cmd::policy::run(&a.common.repo), a.common.json),
         },
+        Cmd::Doctor(a) if a.self_test => emit(&cmd::setup_extras::self_test(a.common.repo), a.common.json),
+        Cmd::Doctor(a) if a.stats => emit(&cmd::stats::run(&a.common.repo), a.common.json),
+        Cmd::Ask(a) => {
+            // With `--answer`, the words are the answer, not a question.
+            let (question, reply) = if a.answer.is_some() { (None, a.question) } else { (a.question, None) };
+            emit(&cmd::work::ask(cmd::work::Ask { question, recommend: a.recommend, blocks: a.blocks, answer: a.answer, reply, repo: a.common.repo }), a.common.json)
+        }
+        Cmd::Memory(a) => emit(&cmd::work::memory(a.action.map(|MemoryCmd::Add { fact }| fact), a.common.repo), a.common.json),
+        Cmd::Handoff(a) => emit(&cmd::work::handoff(a.common.repo), a.common.json),
+        Cmd::Digest(a) => emit(&cmd::work::digest(a.hours, a.common.repo), a.common.json),
+        Cmd::Skills(a) => match a.action {
+            Some(SkillsCmd::Add { source, rev }) => emit(&cmd::capability::skills_add(&source, rev.as_deref(), a.common.repo), a.common.json),
+            None => emit(&cmd::capability::skills_list(a.common.repo), a.common.json),
+        },
+        Cmd::Mcp(a) => match a.action {
+            Some(McpCmd::Audit) => emit(&cmd::capability::mcp_audit(a.common.repo), a.common.json),
+            Some(McpCmd::Proxy { name, command }) => cmd::capability::proxy(&name, &command, a.common.repo),
+            None => emit(&cmd::capability::mcp_list(a.common.repo), a.common.json),
+        },
+        Cmd::Adapter(a) => emit(&cmd::setup_extras::adapter(&a.kind, a.common.repo), a.common.json),
         Cmd::Doctor(a) => cmd::doctor::run(&a.common.repo, a.common.json),
         Cmd::Bypass(a) => emit(
             &cmd::approve::run_bypass(cmd::approve::BypassArgs { reason: a.reason, hours: a.hours, tree: a.tree, passphrase_stdin: a.passphrase_stdin, promote: a.promote, rule: a.rule, back: a.back, interactive: terminal() && !a.common.json, push: a.push, repo: a.common.repo }),

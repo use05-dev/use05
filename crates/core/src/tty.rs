@@ -11,8 +11,6 @@ use std::os::fd::AsRawFd;
 #[cfg(unix)]
 pub fn prompt_secret(prompt: &str) -> io::Result<String> {
     let mut tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
-    write!(tty, "{prompt}")?;
-    tty.flush()?;
     let fd = tty.as_raw_fd();
 
     // SAFETY: termios calls on a file descriptor we just opened and own; the struct is fully
@@ -29,6 +27,15 @@ pub fn prompt_secret(prompt: &str) -> io::Result<String> {
     // SAFETY: as above.
     unsafe {
         libc::tcsetattr(fd, libc::TCSANOW, &quiet);
+    }
+    // Echo is off before the prompt shows, so nothing typed or pasted at the prompt is echoed.
+    let shown = write!(tty, "{prompt}").and_then(|()| tty.flush());
+    if let Err(e) = shown {
+        // SAFETY: restoring the settings we read.
+        unsafe {
+            libc::tcsetattr(fd, libc::TCSANOW, &original);
+        }
+        return Err(e);
     }
     let mut line = String::new();
     let read = BufReader::new(&tty).read_line(&mut line);

@@ -58,7 +58,9 @@ pub fn put(top: &Path, p: &Pending) -> Result<PathBuf> {
     if !ignore.exists() {
         fs::write(&ignore, "*\n").map_err(|e| Error::io("writing the inbox's .gitignore", e))?;
     }
-    let path = dir.join(format!("{}-{}-{}.json", safe(&p.created), safe(&p.id), crate::task::random_id()?));
+    // The fraction of the second keeps two declarations made at once in the order they were made.
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let path = dir.join(format!("{}-{nanos:09}-{}-{}.json", safe(&p.created), safe(&p.id), crate::task::random_id()?));
     let json = serde_json::to_vec_pretty(p).expect("an inbox entry serialises");
     fs::write(&path, json).map_err(|e| Error::io(&format!("writing {}", path.display()), e))?;
     Ok(path)

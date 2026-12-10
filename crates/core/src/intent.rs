@@ -22,6 +22,21 @@ pub struct IntentCard {
     /// The branch this work lands on, if not the policy's default (D69).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// What kind of task this is. Set, the card is a contract and the done gate applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class: Option<crate::contract::TaskClass>,
+    /// Commands that pass only when what was asked for is there.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub criteria: Vec<crate::contract::Criterion>,
+    /// Inventories from the policy that this task must cover.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub census: Vec<String>,
+    /// Kinds of shrinking this plan permits; a person confirms each once.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    /// The file a perf or audit-fix task writes its analysis in.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub analysis: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]

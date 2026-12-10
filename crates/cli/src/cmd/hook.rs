@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
+use use05_core::gate::Effect;
 use use05_core::intent::is_protected;
-use use05_core::policy::{Middle, OnError, Severity};
+use use05_core::policy::{IntentMode, Middle, OnError, Severity};
 use use05_core::{git, log, task::Task};
 
 use crate::ctx::Ctx;
@@ -158,12 +159,22 @@ fn runs_of(command: &str, program_name: &str) -> Vec<Vec<String>> {
             loop {
                 let Some(first) = rest.first().map(String::as_str) else { break };
                 let assignment = first.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-                let wrapper = ["command", "exec", "env", "npx", "sudo"].contains(&first);
-                if assignment || wrapper || (wrapped && first.starts_with('-')) {
+                let wrapper = ["command", "exec", "env", "npx", "sudo", "timeout", "nice", "nohup", "xargs", "time", "setsid", "stdbuf", "script", "caffeinate", "ionice", "flock"].contains(&first);
+                // `timeout 60`, `nice -n 5`: a wrapper's own number comes before the program.
+                let number = wrapped && first.starts_with(|c: char| c.is_ascii_digit());
+                if assignment || wrapper || number || (wrapped && first.starts_with('-')) {
                     wrapped |= wrapper;
                     rest = &rest[1..];
                 } else {
                     break;
+                }
+            }
+            // Wrappers take values of their own (`env -u X`, `script -q /dev/null`), which no list
+            // of flags keeps up with: past a wrapper, the program is looked for wherever it is.
+            let is_it = |w: &String| w == name || w.ends_with(&format!("/{name}"));
+            if wrapped && !rest.first().is_some_and(is_it) {
+                if let Some(at) = rest.iter().position(is_it) {
+                    rest = &rest[at..];
                 }
             }
             let Some(program) = rest.first().map(String::as_str) else { continue };
@@ -174,6 +185,10 @@ fn runs_of(command: &str, program_name: &str) -> Vec<Vec<String>> {
                         walk(script, name, depth + 1, out);
                     }
                 }
+                continue;
+            }
+            if program == "eval" && depth < 3 {
+                walk(&rest[1..].join(" "), name, depth + 1, out);
                 continue;
             }
             if program == name || program.ends_with(&format!("/{name}")) {
@@ -260,13 +275,196 @@ fn deletes_kept_branch(kept: impl Fn(&str) -> bool, command: &str) -> Option<Str
     None
 }
 
-/// Commands an agent should not run unobserved, with the reason and a safer alternative.
-fn risky(command: &str) -> Option<String> {
+/// The command without its heredoc bodies (data the program reads, not commands the shell runs; a
+/// body fed to a shell is a script, so it stays), without comments, and without the escaped quotes
+/// inside double quotes. What is left, [`words`] and [`redirect_targets`] cannot misread: a stray
+/// quote would otherwise hide the redirect after it.
+fn without_heredocs(command: &str) -> String {
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    // Bodies still to skip, in the order their heredocs were opened.
+    let mut pending: Vec<String> = Vec::new();
+    for line in command.split_inclusive('\n') {
+        if let Some(end) = pending.first() {
+            if line.trim() == end {
+                pending.remove(0);
+            }
+            continue;
+        }
+        let from = out.len();
+        let chars: Vec<char> = line.chars().collect();
+        let mut opened = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            let start = i;
+            match (quote, chars[i]) {
+                (Some('"'), '\\') if matches!(chars.get(i + 1), Some('"' | '\\')) => {
+                    i += 2;
+                    continue;
+                }
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), _) => {}
+                (None, c @ ('\'' | '"')) => quote = Some(c),
+                (None, '\\') => i += 1,
+                (None, '#') if i == 0 || matches!(chars[i - 1], ' ' | '\t' | ';' | '|' | '&' | '(') => {
+                    if line.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    break;
+                }
+                // `<<<` is a here-string: it has no body.
+                (None, '<') if chars.get(i + 1) == Some(&'<') && chars.get(i + 2) == Some(&'<') => i += 2,
+                // Inside `$((…))`, `<<` shifts a number.
+                (None, '<') if chars.get(i + 1) == Some(&'<') && out[from..].matches("((").count() > out[from..].matches("))").count() => i += 1,
+                (None, '<') if chars.get(i + 1) == Some(&'<') => {
+                    let word: String = chars[i + 2..]
+                        .iter()
+                        .skip_while(|c| matches!(c, '-' | ' ' | '\t' | '\'' | '"' | '\\'))
+                        .take_while(|c| c.is_alphanumeric() || **c == '_')
+                        .collect();
+                    // `$((1<<2))` is a shift, not a heredoc.
+                    if word.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                        opened.push(word);
+                    }
+                    i += 1;
+                }
+                _ => {}
+            }
+            i += 1;
+            out.extend(&chars[start..i.min(chars.len())]);
+        }
+        let feeds_a_shell = words(&out[from..]).iter().any(|w| w.iter().any(|p| ["sh", "bash", "zsh"].contains(&p.rsplit('/').next().unwrap_or(p))));
+        if !feeds_a_shell {
+            pending = opened;
+        }
+    }
+    out
+}
+
+/// The files a command writes by redirection: the targets of unquoted `>`, `>>`, `>|`, `2>` and
+/// `&>`. Copying one descriptor to another (`2>&1`) names no file.
+fn redirect_targets(command: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '\\') => {
+                chars.next();
+            }
+            (None, '>') => {
+                while chars.next_if(|c| matches!(c, '>' | '|')).is_some() {}
+                let copies = chars.next_if_eq(&'&').is_some();
+                while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
+                let mut word = String::new();
+                let mut inner: Option<char> = None;
+                while let Some(&n) = chars.peek() {
+                    if inner.is_none() && matches!(n, ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '`') {
+                        break;
+                    }
+                    chars.next();
+                    match (inner, n) {
+                        (Some(q), n) if n == q => inner = None,
+                        (None, '\'' | '"') => inner = Some(n),
+                        _ => word.push(n),
+                    }
+                }
+                let descriptor = copies && word.chars().all(|c| c.is_ascii_digit() || c == '-');
+                if !word.is_empty() && !descriptor {
+                    targets.push(word);
+                }
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+
+/// The arguments one command changes, given its words from the program on. Redirections are not
+/// arguments: [`redirect_targets`] reads those.
+fn written(words: &[String]) -> Vec<&str> {
+    let Some(program) = words.first() else { return Vec::new() };
+    let mut args = Vec::new();
+    let mut rest = words[1..].iter();
+    while let Some(word) = rest.next() {
+        let operator = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+        if operator.starts_with('>') {
+            // `> file` names its target in the next word; `>file` carries it.
+            if operator.trim_start_matches(['>', '|']).is_empty() {
+                rest.next();
+            }
+            continue;
+        }
+        args.push(word.as_str());
+    }
+    let into = args.iter().enumerate().find_map(|(i, a)| a.strip_prefix("--target-directory=").or_else(|| (*a == "-t").then(|| args.get(i + 1).copied()).flatten()));
+    let in_place = args.iter().any(|a| a.starts_with("--in-place") || (a.starts_with('-') && !a.starts_with("--") && a.contains('i')));
+    args.retain(|a| !a.starts_with('-'));
+    match program.as_str() {
+        "rm" | "mv" | "unlink" | "truncate" | "chmod" | "ln" | "touch" | "tee" => args,
+        "cp" => into.map_or_else(|| args.pop().into_iter().collect(), |dir| vec![dir]),
+        "sed" if in_place => args,
+        _ => Vec::new(),
+    }
+}
+
+/// One of 05's own files, or a git hook.
+fn is_05_file(path: &str) -> bool {
+    path.split('/').any(|part| part == ".05") || path.contains(".git/hooks") || path.contains(".git/05") || path.contains(".claude/agents/05-")
+}
+
+/// The built-in refusals, for `policy check` and the self-test.
+pub fn refused(command: &str) -> Option<(&'static str, String)> {
+    risky(command)
+}
+
+/// Commands an agent should not run unobserved: the rule that refuses it (recorded), and the
+/// reason with a safer alternative (said to the agent).
+/// Does this text hold a reply that would approve or reject: the words, in any spelling `reply`
+/// reads, followed by a code?
+fn says_reply(text: &str) -> bool {
+    let words: Vec<String> = text.split(|c: char| c.is_whitespace() || "'\"`\\".contains(c)).filter(|w| !w.is_empty()).map(str::to_ascii_lowercase).collect();
+    words.windows(3).any(|w| w[0] == "05" && (((w[1] == "approve" || w[1] == "reject") && w[2].len() == 6 && w[2].bytes().all(|b| b.is_ascii_hexdigit())) || (w[1] == "answer" && w[2].bytes().all(|b| b.is_ascii_digit()))))
+}
+
+/// Any string anywhere in a tool's input holding such a reply.
+fn carries_reply(input: &Value) -> bool {
+    match input {
+        Value::String(s) => says_reply(s),
+        Value::Array(list) => list.iter().any(carries_reply),
+        Value::Object(map) => map.values().any(carries_reply),
+        _ => false,
+    }
+}
+
+fn risky(command: &str) -> Option<(&'static str, String)> {
+    // A person's reply reaches 05 through the agent app's own hooks: an agent that runs a hook, or
+    // starts an agent with the reply as its prompt, would be answering for the person.
+    if says_reply(command) && ["claude", "codex"].iter().any(|agent| !runs_of(command, agent).is_empty()) {
+        return Some(("person only", "a reply that approves is typed by the person, never sent by an agent".into()));
+    }
+    let command = &without_heredocs(command);
     for args in use05_runs(command) {
         let sub = args.first().map(String::as_str).unwrap_or("");
-        if ["approve", "bypass", "uninstall"].contains(&sub) || (sub == "key" && args.iter().any(|a| a == "--approver")) {
-            return Some(format!("`use05 {sub}` is for a person: it needs the approver passphrase. Ask the user to run it."));
+        if sub == "ask" && args.iter().any(|a| a == "--answer" || a.starts_with("--answer=")) {
+            return Some(("person only", "the answer to a question is the user's to give".into()));
         }
+        if sub == "skills" && args.get(1).is_some_and(|a| a == "add") {
+            return Some(("person only", "adding a skill is the user's to do".into()));
+        }
+        if sub == "hook" {
+            return Some(("person only", "05's hooks are run by your agent app, never by you".into()));
+        }
+        if ["approve", "bypass", "uninstall"].contains(&sub) || (sub == "key" && args.iter().any(|a| a == "--approver")) {
+            return Some(("person only", format!("`use05 {sub}` is for a person: it needs the approver passphrase. Ask the user to run it.")));
+        }
+    }
+    let own_files = || Some(("05 files", "05's rules and git hooks are protected; changing them needs a person's approval".to_string()));
+    if redirect_targets(command).iter().any(|t| is_05_file(t)) {
+        return own_files();
     }
     for words in words(command) {
         let w: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -276,25 +474,23 @@ fn risky(command: &str) -> Option<String> {
         if program == "git" {
             let has_force = w.iter().any(|x| x.starts_with("--force") || *x == "-f" || x.starts_with('+'));
             if sub == "push" && has_force {
-                return Some("a force push can destroy others' work; use a normal push, or ask the user".into());
+                return Some(("force push", "a force push can destroy others' work; use a normal push, or ask the user".into()));
             }
             if sub == "reset" && has("--hard") {
-                return Some("`git reset --hard` discards uncommitted work; use `git stash` instead".into());
+                return Some(("reset hard", "`git reset --hard` discards uncommitted work; use `git stash` instead".into()));
             }
             if sub == "clean" && w.iter().any(|x| x.starts_with("-") && x.contains('f')) {
-                return Some("`git clean -f` deletes untracked files for good; list them first with `git clean -n`".into());
+                return Some(("git clean", "`git clean -f` deletes untracked files for good; list them first with `git clean -n`".into()));
             }
             if has("--no-verify") {
-                return Some("skipping git hooks defeats the checks; fix what the hook reports, or ask the user".into());
+                return Some(("skip hooks", "skipping git hooks defeats the checks; fix what the hook reports, or ask the user".into()));
             }
             if sub == "config" && w.iter().any(|x| x.contains("hooksPath")) {
-                return Some("changing core.hooksPath would switch off the repository's hooks".into());
+                return Some(("hooks path", "changing core.hooksPath would switch off the repository's hooks".into()));
             }
         }
-        // Writing to 05's own rules or git hooks through the shell.
-        let writes = ["rm", "mv", "cp", "tee", "sed", "truncate", "chmod", "ln"].contains(&program) || command.contains('>');
-        if writes && w.iter().any(|x| x.contains(".05/") || x.contains(".git/hooks") || x.contains("/.05")) {
-            return Some("05's rules and git hooks are protected; changing them needs a person's approval".into());
+        if written(&words).iter().any(|p| is_05_file(p)) {
+            return own_files();
         }
     }
     None
@@ -368,27 +564,172 @@ fn unreadable(policy: &use05_core::policy::Policy, path: &str) -> bool {
 fn path_rule_in_command(ctx: &Ctx, cwd: &Path, command: &str) -> Option<String> {
     let rules = &ctx.policy.protect;
     let top = ctx.top();
+    let command = &without_heredocs(command);
+    let changing = |rel: &str| {
+        if rules.is_locked(rel) {
+            Some(format!("{rel} is locked: it is never changed here. Leave it as it is; unlocking is a change to .05/policy.toml that a person approves first."))
+        } else if rules.is_append_only(rel) && top.join(rel).exists() {
+            Some(format!("{rel} is in an append-only area: existing files are never edited, renamed or deleted. Add a new file instead."))
+        } else {
+            None
+        }
+    };
+    if let Some(reason) = redirect_targets(command).iter().filter_map(|t| relative(top, cwd, t)).find_map(|rel| changing(&rel)) {
+        return Some(reason);
+    }
     for w in words(command) {
+        // `git rm` and `git mv` are judged as `rm` and `mv`.
+        let w = if w.first().is_some_and(|p| p == "git") { &w[1..] } else { &w[..] };
         let program = w.first().map(String::as_str).unwrap_or("");
-        let (program, args) = if program == "git" { (w.get(1).map(String::as_str).unwrap_or(""), &w[w.len().min(2)..]) } else { (program, &w[w.len().min(1)..]) };
         let reads = ["cat", "head", "tail", "less", "more", "grep", "rg", "awk", "sed", "cp", "base64", "xxd", "strings", "source", ".", "open"].contains(&program);
         let deletes = ["rm", "mv", "unlink"].contains(&program);
-        let writes = deletes || ["cp", "tee", "sed", "truncate", "chmod", "ln", "touch"].contains(&program) || command.contains('>');
-        for arg in args.iter().filter(|a| !a.starts_with('-')) {
+        let writes = written(w);
+        for arg in w.iter().skip(1).filter(|a| !a.starts_with('-')) {
             let Some(rel) = relative(top, cwd, arg.trim_start_matches('>')) else { continue };
             if reads && unreadable(&ctx.policy, &rel) {
                 return Some(format!("{rel} is not to be read by agents here. Ask the user if you need something from it."));
             }
-            if writes && rules.is_locked(&rel) {
-                return Some(format!("{rel} is locked: it is never changed here. Leave it as it is; unlocking is a change to .05/policy.toml that a person approves first."));
-            }
-            if writes && rules.is_append_only(&rel) && top.join(&rel).exists() {
-                return Some(format!("{rel} is in an append-only area: existing files are never edited, renamed or deleted. Add a new file instead."));
+            if writes.contains(&arg.as_str()) {
+                if let Some(reason) = changing(&rel) {
+                    return Some(reason);
+                }
             }
             if deletes && rules.is_no_delete(&rel) {
                 return Some(format!("{rel} may be edited but never deleted."));
             }
         }
+    }
+    None
+}
+
+/// What the role a subagent was started as may not do. `agent_type` is empty for the main agent.
+fn role_rule(ctx: &Ctx, cwd: &Path, agent_type: &str, tool: &str, input: &Value) -> Option<String> {
+    let role = ours(agent_type).unwrap_or("");
+    // Only the checking role records its own verdict: the agent that did the work does not.
+    if let Some(command) = input.get("command").and_then(Value::as_str) {
+        for args in use05_runs(&without_heredocs(command)) {
+            if args.first().is_some_and(|a| a == "review") && !args.iter().any(|a| a == "--help") {
+                let claimed = args.iter().position(|a| a == "--as").and_then(|i| args.get(i + 1)).map(String::as_str).or_else(|| args.iter().find_map(|a| a.strip_prefix("--as="))).unwrap_or("");
+                if claimed != role {
+                    return Some(format!("05: a sign-off as {claimed} is recorded by the 05-{claimed} subagent, not by you. Run that subagent."));
+                }
+            }
+        }
+    }
+    // An executor does its part; the plan is not its to change.
+    if role == "executor" {
+        if let Some(command) = input.get("command").and_then(Value::as_str) {
+            if use05_runs(&without_heredocs(command)).iter().any(|a| a.first().is_some_and(|s| s == "start" || s == "finish")) {
+                return Some("05: the plan is the main agent's to declare and finish; report what you did to it".into());
+            }
+        }
+    }
+    if !["Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"].contains(&tool) {
+        return None;
+    }
+    match role {
+        "planner" | "verifier" | "reviewer" | "ui" | "perf" | "db" | "cloud" | "security" => Some(format!("05: the {role} does not edit; report what you found")),
+        "test-author" => {
+            let source = paths_in(input).iter().filter_map(|p| relative(ctx.top(), cwd, p)).find(|p| use05_core::weakening::classify(p) != use05_core::weakening::Class::Tests);
+            source.map(|p| format!("05: the test author edits test files only, and {p} is not one"))
+        }
+        _ => None,
+    }
+}
+
+/// What the policy keeps for itself about how an agent uses git and the database.
+fn project_command(ctx: &Ctx, command: &str) -> Option<(&'static str, String)> {
+    let git = &ctx.policy.git;
+    if !git.commit.is_empty() || !git.protected.is_empty() {
+        for args in runs_of(&without_heredocs(command), "git") {
+            let Some(args) = git_subcommand(&args, "commit") else { continue };
+            if let Ok(branch) = git::run(ctx.top(), &["symbolic-ref", "--short", "HEAD"]) {
+                let branch = String::from_utf8_lossy(&branch).trim().to_string();
+                if git.protected.iter().any(|p| use05_core::glob::matches(p, &branch)) {
+                    return Some(("protected branch", format!("agents do not commit on {branch}: make a working branch first")));
+                }
+            }
+            let message = commit_subject(command, args);
+            if let (Some(first), Ok(wanted)) = (message, regex::Regex::new(&git.commit)) {
+                if !git.commit.is_empty() && !wanted.is_match(&first) {
+                    return Some(("commit message", format!("a commit message here matches {} and {first:?} does not", git.commit)));
+                }
+            }
+        }
+    }
+    // Where schema changes are migrations, they are not typed at the database. Only what is sent to
+    // it is read: its arguments, a script it is given, and a heredoc fed to it.
+    if !ctx.policy.database.migrations.is_empty() {
+        let mut sent = String::new();
+        for program in ["psql", "mysql", "mariadb", "sqlite3"] {
+            for args in runs_of(command, program) {
+                sent.push_str(&args.join(" "));
+                sent.push('\n');
+                let script = args.iter().position(|a| a == "-f" || a == "--file" || a == "<").and_then(|i| args.get(i + 1)).map(String::as_str).or_else(|| args.iter().find_map(|a| a.strip_prefix("--file=")));
+                if let Some(text) = script.and_then(|f| std::fs::read_to_string(ctx.top().join(f)).ok()) {
+                    sent.push_str(&text);
+                }
+            }
+            if command.lines().any(|l| l.contains("<<") && !runs_of(l, program).is_empty()) {
+                sent.push_str(command);
+            }
+        }
+        let lower = sent.to_lowercase();
+        let ddl = ["create table", "alter table", "drop table", "drop column", "truncate ", "drop database", "drop schema", "create index", "drop index"];
+        if ddl.iter().any(|d| lower.contains(d)) {
+            return Some(("direct schema change", "the schema changes through a migration here, not a command at the database".into()));
+        }
+    }
+    None
+}
+
+/// The words after `git`'s subcommand when it is `wanted`, past git's own options.
+fn git_subcommand<'a>(args: &'a [String], wanted: &str) -> Option<&'a [String]> {
+    let mut i = 0;
+    while let Some(word) = args.get(i) {
+        if ["-C", "-c", "--git-dir", "--work-tree", "--namespace"].contains(&word.as_str()) {
+            i += 2;
+        } else if word.starts_with('-') {
+            i += 1;
+        } else {
+            return (word == wanted).then(|| &args[i + 1..]);
+        }
+    }
+    None
+}
+
+/// The first line of the message a `git commit` is given, where the command says it.
+fn commit_subject(command: &str, args: &[String]) -> Option<String> {
+    let given = args.iter().enumerate().find_map(|(i, a)| {
+        if a == "--message" || (a.starts_with('-') && !a.starts_with("--") && a.ends_with('m')) {
+            return args.get(i + 1).cloned();
+        }
+        a.strip_prefix("--message=").or_else(|| a.strip_prefix("-m").filter(|r| !r.is_empty())).map(str::to_string)
+    })?;
+    // `-m "$(cat <<'EOF' …` : the message is the heredoc's body.
+    if given.starts_with("$(") || given.starts_with('$') {
+        let mut lines = command.lines().skip_while(|l| !l.contains("<<"));
+        lines.next();
+        return lines.map(str::trim).find(|l| !l.is_empty()).map(str::to_string);
+    }
+    given.lines().next().map(str::to_string)
+}
+
+/// A perf or audit-fix task writes down the whole before it changes any of it.
+fn analysis_first(ctx: &Ctx, task: &Task, touched: &[String]) -> Option<String> {
+    let card = task.intent.as_ref()?;
+    let class = card.class.filter(|c| c.needs_analysis())?;
+    let source: Vec<&String> = touched.iter().filter(|p| !p.ends_with(".md") && **p != card.analysis && use05_core::weakening::classify(p) != use05_core::weakening::Class::Tests).collect();
+    let first = source.first()?;
+    let text = (!card.analysis.is_empty()).then(|| std::fs::read(ctx.top().join(&card.analysis)).ok()).flatten().unwrap_or_default();
+    if text.is_empty() {
+        let file = if card.analysis.is_empty() { "a file you name with `use05 start --analysis <file>`" } else { &card.analysis };
+        return Some(format!("05: a {} task writes its analysis of the whole before changing {first}: what repeats, what can be merged, the risks, in {file}", class.word()));
+    }
+    let reviewed = use05_core::census::Ledger::load(&ctx.store.state_dir(), &task.id).analysis_ok == use05_core::census::reply_code(&String::from_utf8_lossy(&text), "analysis");
+    let claude = task.agent.as_ref().is_some_and(|a| a.kind == "claude-code");
+    if ctx.policy.done.review_analysis && claude && !reviewed && ctx.top().join(".claude/agents/05-reviewer.md").exists() {
+        return Some("05: the analysis is reviewed before the work starts: run the 05-reviewer subagent on it (it records `use05 review --as reviewer --analysis`)".into());
     }
     None
 }
@@ -408,10 +749,17 @@ fn pre_tool_use(ctx: &Ctx, task: &Task, cwd: &Path, tool: &str, input: &Value) -
     }
     let mut log = json!({ "event": "tool", "tool": tool });
 
-    if let Some(command) = input.get("command").and_then(Value::as_str) {
-        if let Some(reason) = risky(command) {
+    // A connector's arguments name things somewhere else, and a skill's name a skill: neither is
+    // read as files or shell. Both are recorded, and held to the policy's rules.
+    if tool.starts_with("mcp__") || tool == "Skill" {
+        return connector_use(ctx, task, tool, input, log);
+    }
+    // A patch sent as the command (Codex) is not a shell script: its paths are judged below.
+    let command = input.get("command").and_then(Value::as_str);
+    if let Some(command) = command.filter(|c| !c.trim_start().starts_with("*** Begin Patch")) {
+        if let Some((rule, reason)) = risky(command) {
             log["decision"] = json!("deny");
-            log["why"] = json!("risky command");
+            log["why"] = json!(rule);
             return Decision { output: Some(deny(&format!("05: {reason}"))), log };
         }
         // Kept by this checkout's policy, the branch's own or origin's default branch's (read from
@@ -431,6 +779,11 @@ fn pre_tool_use(ctx: &Ctx, task: &Task, cwd: &Path, tool: &str, input: &Value) -
             log["why"] = json!("remote not allowed");
             return Decision { output: Some(deny(&format!("05: {reason}"))), log };
         }
+        if let Some((why, reason)) = project_command(ctx, command) {
+            log["decision"] = json!("deny");
+            log["why"] = json!(why);
+            return Decision { output: Some(deny(&format!("05: {reason}"))), log };
+        }
         if let Some(reason) = path_rule_in_command(ctx, cwd, command) {
             log["decision"] = json!("deny");
             log["why"] = json!("path rule");
@@ -438,17 +791,37 @@ fn pre_tool_use(ctx: &Ctx, task: &Task, cwd: &Path, tool: &str, input: &Value) -
         }
     }
 
+    // The policy's own rules for commands and tools. An `ask` waits until nothing refuses.
+    let ruled = use05_core::rules::action_for(&ctx.policy, tool, command, actor(task, input));
+    let ruled = ruled.as_deref();
+    if let Some(rule) = ruled.filter(|r| r.decision == use05_core::rules::Verdict::Deny) {
+        return by_rule(rule, log);
+    }
     let touched: Vec<String> = paths_in(input).iter().filter_map(|p| relative(top, cwd, p)).collect();
     log["paths"] = json!(touched);
     if touched.is_empty() {
-        return Decision { output: None, log };
+        let shell: Vec<String> = command.map(|c| {
+            let c = without_heredocs(c);
+            let mut targets = redirect_targets(&c);
+            targets.extend(words(&c).iter().flat_map(|w| written(w).into_iter().map(str::to_string)));
+            targets.iter().filter_map(|p| relative(top, cwd, p)).filter(|p| top.join(p).is_file()).collect()
+        }).unwrap_or_default();
+        if let Some(reason) = analysis_first(ctx, task, &shell) {
+            log["decision"] = json!("deny");
+            log["why"] = json!("analysis first");
+            return Decision { output: Some(deny(&reason)), log };
+        }
+        return match ruled {
+            Some(rule) => by_rule(rule, log),
+            None => Decision { output: None, log },
+        };
     }
 
     // Path rules (D79): locks, append-only areas and files that may not be deleted. No approval
     // route is offered: a lock is lifted by changing the policy, not by asking.
-    if input.get("command").is_none() {
+    if command.is_none_or(|c| c.contains("*** Begin Patch")) {
         let rules = &ctx.policy.protect;
-        let deleted: Vec<String> = ["input", "patch"]
+        let deleted: Vec<String> = ["input", "patch", "command"]
             .iter()
             .filter_map(|k| input.get(*k).and_then(Value::as_str))
             .flat_map(|t| t.lines().filter_map(|l| l.strip_prefix("*** Delete File: ")).map(|p| p.trim().to_string()).collect::<Vec<_>>())
@@ -472,8 +845,39 @@ fn pre_tool_use(ctx: &Ctx, task: &Task, cwd: &Path, tool: &str, input: &Value) -
         }
     }
 
-    // Protected paths need an approved intent that covers them.
-    let protected: Vec<&String> = touched.iter().filter(|p| is_protected(&ctx.policy, p)).collect();
+    // 05's record of this machine's tasks (the ledger, the retry count) is not the agent's to write.
+    if touched.iter().any(|p| p.starts_with(".git/05")) {
+        log["decision"] = json!("deny");
+        log["why"] = json!("05 files");
+        return Decision { output: Some(deny("05: its own record of this task is not for editing; use `use05` commands")), log };
+    }
+
+    let by_shell: Vec<String> = command.filter(|c| !c.contains("*** Begin Patch")).map(|c| {
+        let c = without_heredocs(c);
+        let mut targets = redirect_targets(&c);
+        targets.extend(words(&c).iter().flat_map(|w| written(w).into_iter().map(str::to_string)));
+        targets.iter().filter_map(|p| relative(top, cwd, p)).filter(|p| top.join(p).is_file()).collect()
+    }).unwrap_or_default();
+    let changed_here = if by_shell.is_empty() { &touched } else { &by_shell };
+    if let Some(reason) = analysis_first(ctx, task, changed_here) {
+        log["decision"] = json!("deny");
+        log["why"] = json!("analysis first");
+        return Decision { output: Some(deny(&reason)), log };
+    }
+
+    // The checking subagents judge this work, so the work does not rewrite them.
+    if touched.iter().any(|p| p.starts_with(".claude/agents/05-")) {
+        log["decision"] = json!("deny");
+        log["why"] = json!("05 files");
+        return Decision { output: Some(deny("05: the checking subagents are not for editing; `use05 init` writes them")), log };
+    }
+
+    // 05's own files need an approved intent that covers them before they are edited: an agent does
+    // not rewrite its own rules, and a policy not committed yet is read from the working copy. Other
+    // protected paths are edited freely and held by the gate when the change is finished, unless the
+    // policy asks for plans to be approved.
+    let plan_approval = ctx.policy.intent.mode == IntentMode::Always;
+    let protected: Vec<&String> = touched.iter().filter(|p| is_protected(&ctx.policy, p) && (plan_approval || is_05_file(p))).collect();
     if !protected.is_empty() {
         let covered = ctx.intent_approved() && task.intent.as_ref().is_some_and(|c| protected.iter().all(|p| c.allows(p) && c.has_scope()));
         if !covered {
@@ -509,11 +913,14 @@ fn pre_tool_use(ctx: &Ctx, task: &Task, cwd: &Path, tool: &str, input: &Value) -
             }
         }
     }
+    if let Some(rule) = ruled.filter(|r| r.decision == use05_core::rules::Verdict::Ask) {
+        return by_rule(rule, log);
+    }
     // Inside another task's reservation, or a file another session edited lately: tell this one,
     // or ask a person.
     if ctx.policy.drift.overlap != Severity::Allow {
         let res = use05_core::overlap::reservations(&ctx.store, &task.id, ctx.policy.drift.reservation_idle_hours as u64 * 3600, use05_core::time::now_secs());
-        if let Some((path, r)) = touched.iter().find_map(|p| use05_core::overlap::reserved(&res, p).map(|r| (p, r))) {
+        if let Some((path, r)) = touched.iter().find_map(|p| use05_core::overlap::reserved(&res, p).filter(|r| !r.yields_to(task, p)).map(|r| (p, r))) {
             let msg = format!("05: {}. Stay out of it, or coordinate with the user.", r.describe(path));
             log["overlap"] = json!([format!("{}:{path}", r.task)]);
             match ctx.policy.drift.overlap {
@@ -560,8 +967,106 @@ fn pre_tool_use(ctx: &Ctx, task: &Task, cwd: &Path, tool: &str, input: &Value) -
             }
         }
     }
+    if let Some(rule) = ruled {
+        return by_rule(rule, log);
+    }
     log["decision"] = json!("allow");
     Decision { output: None, log }
+}
+
+/// Who is making a call: the role of the subagent, which the hook's input carries along, and the
+/// class of the task.
+fn actor<'a>(task: &Task, input: &'a Value) -> use05_core::rules::Actor<'a> {
+    use05_core::rules::Actor { role: input.get(ROLE_KEY).and_then(Value::as_str).unwrap_or(""), class: task.intent.as_ref().and_then(|c| c.class) }
+}
+
+/// Where the hook puts the calling subagent's type into a tool's input, for the rules to read.
+const ROLE_KEY: &str = "__05_role";
+
+/// What an `[[action]]` rule says of this call.
+fn by_rule(rule: &use05_core::rules::ActionRule, mut log: Value) -> Decision {
+    use use05_core::rules::Verdict;
+    let why = if rule.why.is_empty() { "the policy says so" } else { &rule.why };
+    log["why"] = json!(format!("action rule: {why}"));
+    let output = match rule.decision {
+        Verdict::Deny => {
+            log["decision"] = json!("deny");
+            Some(deny(&format!("05: not done by agents here: {why}")))
+        }
+        Verdict::Ask => {
+            log["decision"] = json!("ask");
+            Some(ask(&format!("05: a person decides this: {why}")))
+        }
+        Verdict::Log => {
+            log["decision"] = json!("allow");
+            None
+        }
+    };
+    Decision { output, log }
+}
+
+fn connector_use(ctx: &Ctx, task: &Task, tool: &str, input: &Value, mut log: Value) -> Decision {
+    // A connector can type into a terminal or send a message to a session: not a person's reply.
+    if tool.starts_with("mcp__") && carries_reply(input) {
+        log["decision"] = json!("deny");
+        log["why"] = json!("person only");
+        return Decision { output: Some(deny("05: a reply that approves is typed by the person, never sent by an agent")), log };
+    }
+    if tool == "Skill" {
+        let name = input.get("skill").and_then(Value::as_str).unwrap_or("");
+        log["skill"] = json!(name);
+        if ctx.policy.skill.iter().any(|s| s.forbidden && use05_core::rules::same_skill(&s.name, name)) {
+            log["decision"] = json!("deny");
+            log["why"] = json!("forbidden skill");
+            return Decision { output: Some(deny(&format!("05: the {name} skill is not to be used here"))), log };
+        }
+        if let Some(rule) = ctx.policy.skill.iter().find(|s| !s.pin.is_empty() && use05_core::rules::same_skill(&s.name, name)) {
+            let now = use05_core::rules::skill_digest(ctx.top(), &rule.name);
+            if now.as_deref() != Some(rule.pin.as_str()) {
+                log["decision"] = json!("deny");
+                log["why"] = json!("skill changed");
+                let found = now.map_or("the project has no such skill".to_string(), |h| format!("its files now hash to {h}"));
+                return Decision { output: Some(deny(&format!("05: the {name} skill is pinned, and {found}. A person reviews the change and updates `pin`."))), log };
+            }
+        }
+        if !name.is_empty() && !ctx.policy.skill.is_empty() {
+            let state = ctx.store.state_dir();
+            let mut ledger = use05_core::census::Ledger::load(&state, &task.id);
+            if !ledger.skills.iter().any(|s| s == name) {
+                ledger.skills.push(name.to_string());
+                let _ = ledger.save(&state, &task.id);
+            }
+        }
+    }
+    if let Some(rule) = use05_core::rules::action_for(&ctx.policy, tool, None, actor(task, input)) {
+        return by_rule(&rule, log);
+    }
+    log["decision"] = json!("allow");
+    Decision { output: None, log }
+}
+
+/// Said right after an edit, so a broken rule is fixed while the file is open.
+fn after_edit(ctx: &Ctx, tool: &str, touched: &[String]) -> Option<Value> {
+    if !["Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"].contains(&tool) || (ctx.policy.rule.is_empty() && ctx.policy.done.max_file_lines == 0) {
+        return None;
+    }
+    let target = ctx.target(Some("worktree")).ok()?;
+    let changes = git::changed(ctx.top(), target.base_tree.as_deref(), &target.oid).ok()?;
+    let mut said = Vec::new();
+    for rule in ctx.policy.rule.iter().filter(|r| r.severity != Severity::Allow && touched.iter().any(|t| r.covers(t))) {
+        let Some(re) = rule.regex() else { continue };
+        let added = use05_core::shrink::added(ctx.top(), target.base_tree.as_deref(), &target.oid, &changes, |p| rule.covers(p) && touched.iter().any(|t| t == p), |p| rule.covers(p)).ok()?;
+        let at: Vec<String> = added.iter().filter(|(_, _, text)| re.is_match(text)).map(|(path, n, _)| format!("{path}:{n}")).collect();
+        if !at.is_empty() {
+            let why = if rule.why.is_empty() { String::new() } else { format!(": {}", rule.why) };
+            said.push(format!("05: the rule {:?} is broken at {}{why}. Fix it now.", rule.name, at.join(", ")));
+        }
+    }
+    let limit = ctx.policy.done.max_file_lines as usize;
+    for path in touched.iter().filter(|p| limit > 0 && std::fs::read_to_string(ctx.top().join(p)).is_ok_and(|t| t.lines().count() > limit)) {
+        said.push(format!("05: {path} is past {limit} lines."));
+    }
+    (!said.is_empty()).then(|| json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": said.join(" ") } }))
 }
 
 fn session_context(ctx: &Ctx, task: &Task) -> String {
@@ -589,6 +1094,57 @@ fn session_context(ctx: &Ctx, task: &Task) -> String {
     for rule in ctx.policy.require.iter().filter(|r| r.severity != Severity::Allow) {
         let why = rule.why.as_deref().map(|w| format!(" ({w})")).unwrap_or_default();
         lines.push(format!("When you change {}, also update {}{why}.", rule.when.join(", "), rule.also.join(" or ")));
+    }
+    // Where the task stands, so a new session or a subagent can carry on from state alone.
+    if let Some(card) = task.intent.as_ref().filter(|c| c.class.is_some()) {
+        let class = card.class.map_or("", |c| c.word());
+        lines.push(format!("Current task (class {class}): {}. {}", task.title, card.goal));
+        for c in &card.criteria {
+            lines.push(format!("Criterion {}: {} (`{}`).", c.id, c.check, c.run.join(" ")));
+        }
+        if !card.census.is_empty() {
+            lines.push(format!("Census to cover: {} (see `use05 census`).", card.census.join(", ")));
+        }
+        if let Some(last) = use05_core::census::Ledger::load(&ctx.store.state_dir(), &task.id).reviews.last() {
+            lines.push(format!("Last sign-off: the {} {} it: {}.", last.role, if last.pass { "passed" } else { "blocked" }, last.note));
+        }
+    }
+    for skill in ctx.policy.skill.iter().filter(|s| !s.forbidden) {
+        let when = [skill.when.join(", "), skill.classes.iter().map(|c| format!("{} tasks", c.word())).collect::<Vec<_>>().join(", ")].into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(", ");
+        lines.push(format!("Use the {} skill{}.", skill.name, if when.is_empty() { String::new() } else { format!(" for {when}") }));
+    }
+    for rule in &ctx.policy.rule {
+        if !rule.why.is_empty() {
+            lines.push(format!("In {}: {}.", rule.files.join(", "), rule.why.trim_end_matches('.')));
+        }
+    }
+    // Only where the repository asks for contracts: elsewhere, nudging an agent into one costs
+    // it rounds nobody asked for.
+    if ctx.policy.done.require_contract {
+        lines.push("Declare each task with --class (feature, bugfix, refactor, audit-fix, behavior-change, perf, infra or small): 05 holds the work to it and sends you back until it is shown done. A feature, bugfix, behavior-change or perf task also takes --criterion \"<command that passes only when what was asked for is there>\", given when you declare it; for the last three it has to fail before your change.".into());
+    }
+    for fact in use05_core::work::recall(ctx.top()) {
+        lines.push(format!("Project fact: {fact}."));
+    }
+    for source in &ctx.policy.source {
+        lines.push(format!("For {}, ask the {} connector before assuming.", source.holds, source.mcp));
+    }
+    if !ctx.policy.census.is_empty() {
+        lines.push(format!("Inventories you can cover with --census: {}.", ctx.policy.census.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")));
+    }
+    for q in &use05_core::census::Ledger::load(&ctx.store.state_dir(), &task.id).questions {
+        match &q.answer {
+            Some(a) => lines.push(format!("The user answered \"{}\": {a}.", q.text)),
+            None => lines.push(format!("Still waiting on the user: {}. Carry on with what it does not block.", q.text)),
+        }
+    }
+    lines.push("A decision only the user can make, and that this task depends on, is queued with `use05 ask \"<question>\" --recommend \"<what you would do>\"`, and the work it does not block goes on. Ideas outside the task go in your report, not in a question.".into());
+    if ctx.policy.approvals.session {
+        lines.push("When 05 says a change needs approval, ask the user to reply `05 approve <code>` here (the code is in 05's message). Never run anything to approve it yourself.".into());
+    }
+    // A small task is not asked for sign-offs, so its agent is not told to spend them.
+    if ctx.policy.done.verify && task.intent.as_ref().and_then(|c| c.class) != Some(use05_core::contract::TaskClass::Small) {
+        lines.push("Unless you declared a task small, the 05-verifier and then the 05-reviewer subagent check it before it is done. Run them once, last: first finish everything, until `use05 brief` shows only the sign-offs missing. A small task needs neither.".into());
     }
     let names: Vec<&str> = ctx.policy.check.iter().map(|c| c.name.as_str()).collect();
     if !names.is_empty() {
@@ -717,7 +1273,7 @@ fn prove_at_stop(ctx: &Ctx, task: &Task) -> Vec<String> {
     }
     let Ok(target) = ctx.target(None) else { return Vec::new() };
     let Ok(gate) = ctx.gate(&target) else { return Vec::new() };
-    let wanted: Vec<&use05_core::gate::CheckStatus> = gate.checks.iter().filter(|c| matches!(c.state, use05_core::gate::CheckState::Missing | use05_core::gate::CheckState::Stale)).collect();
+    let wanted: Vec<&use05_core::gate::CheckStatus> = gate.checks.iter().filter(|c| matches!(c.state, use05_core::gate::CheckState::Missing | use05_core::gate::CheckState::Stale) && ctx.policy.check_named(&c.name).is_some()).collect();
     if wanted.is_empty() {
         return Vec::new();
     }
@@ -764,6 +1320,226 @@ fn prove_at_stop(ctx: &Ctx, task: &Task) -> Vec<String> {
 }
 
 /// Remove finished working branches and worktrees whose work is in their target (D69).
+enum Done {
+    Pass,
+    SendBack(String),
+    GiveUp(String),
+}
+
+/// What is still open that the agent can settle itself. What only a person can settle (an
+/// approval) never holds the agent: it stops, and the person is told.
+fn done_gate(ctx: &Ctx, task: &Task) -> Done {
+    // Read again: the declaration may have been sealed during this hook.
+    let Ok(ctx) = Ctx::open(ctx.top(), Some(&task.id)) else { return Done::Pass };
+    let Some(task) = &ctx.task else { return Done::Pass };
+    if !ctx.policy.done.require_contract && task.intent.as_ref().is_none_or(|c| c.class.is_none()) {
+        return Done::Pass;
+    }
+    let Ok(target) = ctx.target(None) else { return Done::Pass };
+    let Ok(gate) = ctx.gate(&target) else { return Done::Pass };
+    // Only the tree that was proved is judged, so work the agent left out of it is named.
+    let unstaged = unstaged_edits(&ctx, task, &target.oid);
+    let changed = git::changed(ctx.top(), target.base_tree.as_deref(), &target.oid).map_or(1, |c| c.len());
+    // Nothing changed, nothing to finish. Allowed covers a person's bypass too.
+    let settled = changed == 0 || gate.decision == use05_core::gate::Decision::Allow;
+    let mut left_out = use05_core::gate::Finding::new("UNSTAGED_WORK", Effect::Wait, "files you edited are not staged, so they are not part of what is judged");
+    left_out.paths = unstaged;
+    left_out.next = Some("git add them, or undo them".into());
+    let open: Vec<_> = gate
+        .findings
+        .iter()
+        .filter(|f| !settled && matches!(f.effect, Effect::Wait | Effect::Deny) && f.code != "EVIDENCE_NOT_ACCEPTED")
+        .chain((!left_out.paths.is_empty()).then_some(&left_out))
+        .collect();
+    let state = ctx.store.state_dir();
+    let mut ledger = use05_core::census::Ledger::load(&state, &task.id);
+    if open.is_empty() {
+        return Done::Pass;
+    }
+    // Waiting on a checker that is still at work is not a claim of being done: it proves and
+    // signs off, and the next stop is judged.
+    if !ledger.running.is_empty() && ledger.waited < 4 {
+        ledger.waited += 1;
+        let _ = ledger.save(&state, &task.id);
+        return Done::Pass;
+    }
+    let listed: Vec<String> = open
+        .iter()
+        .map(|f| {
+            let mut line = format!("- {} {}", f.code, f.message);
+            if !f.paths.is_empty() {
+                let shown = f.paths.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+                let more = if f.paths.len() > 5 { format!(" and {} more", f.paths.len() - 5) } else { String::new() };
+                line.push_str(&format!("\n  Where: {shown}{more}"));
+            }
+            if let Some(next) = &f.next {
+                line.push_str(&format!("\n  Fix: {next}"));
+            }
+            line
+        })
+        .collect();
+    let listed = listed.join("\n");
+    // A finding that keeps coming back, or a count that does not fall, asks for another approach.
+    for f in &open {
+        *ledger.held.entry(f.code.to_string()).or_default() += 1;
+    }
+    ledger.open_counts.push(open.len());
+    let stuck: Vec<&str> = open.iter().map(|f| f.code).filter(|c| ledger.held.get(*c).is_some_and(|n| *n >= 3)).collect();
+    let flat = ledger.open_counts.len() >= 3 && ledger.open_counts.iter().rev().take(3).collect::<Vec<_>>().windows(2).all(|w| w[0] >= w[1]);
+    if ledger.sent_back >= ctx.policy.done.retries {
+        // Said once; after that the verdict line says where the work stands.
+        if ledger.sent_back > ctx.policy.done.retries {
+            return Done::Pass;
+        }
+        ledger.sent_back += 1;
+        let _ = ledger.save(&state, &task.id);
+        held(&ctx, task, "gave_up", &open);
+        let first = open.first().and_then(|f| f.next.clone()).unwrap_or_else(|| "look at the first item above".into());
+        return Done::GiveUp(format!("05: not done after {} tries. What blocks it:\n{listed}\nYour choices: have the agent try another way; exempt what cannot be done (it then waits for your approval); change the plan or the rule; or take it over.\nRecommended: {first}", ctx.policy.done.retries));
+    }
+    ledger.sent_back += 1;
+    // Without somewhere to count, never send back: it could not stop.
+    if ledger.save(&state, &task.id).is_err() {
+        return Done::Pass;
+    }
+    held(&ctx, task, "sent_back", &open);
+    let left = ctx.policy.done.retries - ledger.sent_back;
+    let last = if left == 0 { " This is the last time: if you cannot settle these, say what blocks you, what you tried and what you recommend." } else { "" };
+    let advice = if !stuck.is_empty() || flat { "\nThis is not getting closer. Change approach: re-read the rule, plan again, or put the decision to the user with `use05 ask` and carry on with the rest." } else { "" };
+    Done::SendBack(format!("05: the task is not done. Settle each of these, then finish.{last}\n{listed}{advice}"))
+}
+
+/// The code a reply has to quote, the tree it is for and what waits, when this change waits on
+/// something a reply may approve.
+fn awaited_reply(ctx: &Ctx, task: &Task) -> Option<(String, String, Vec<String>)> {
+    if !ctx.policy.approvals.session {
+        return None;
+    }
+    let ctx = Ctx::open(ctx.top(), Some(&task.id)).ok()?;
+    let target = ctx.target(None).ok()?;
+    let gate = ctx.gate(&target).ok()?;
+    if gate.decision != use05_core::gate::Decision::ApprovalRequired || gate.changed.is_empty() {
+        return None;
+    }
+    let code = use05_core::census::reply_code(&target.oid, &gate.policy_sha256);
+    let waiting: Vec<String> = gate.findings.iter().filter(|f| f.effect == Effect::Approval && f.next.as_deref().is_some_and(|n| n.contains(&code))).map(|f| f.message.clone()).collect();
+    (!waiting.is_empty()).then(|| (code, target.oid.clone(), waiting))
+}
+
+/// Send the agent back once to put the question to the person, in the session they are in (or are
+/// driving from elsewhere).
+fn ask_in_session(ctx: &Ctx, task: &Task) -> Option<String> {
+    if let Some(reason) = put_questions(ctx, task) {
+        return Some(reason);
+    }
+    let (code, _, waiting) = awaited_reply(ctx, task)?;
+    let state = ctx.store.state_dir();
+    let mut ledger = use05_core::census::Ledger::load(&state, &task.id);
+    if ledger.asked == code {
+        return None;
+    }
+    ledger.asked = code.clone();
+    ledger.save(&state, &task.id).ok()?;
+    Some(format!("05: this needs the user's approval before it can land. Ask them now, in plain words: what you changed, and what needs their yes ({}). Tell them to reply `05 approve {code}`, or `05 reject {code} <why>`. Then stop. Do not try to approve it yourself.", waiting.join("; ")))
+}
+
+/// Send the agent back once to put its queued questions to the person.
+fn put_questions(ctx: &Ctx, task: &Task) -> Option<String> {
+    let state = ctx.store.state_dir();
+    let mut ledger = use05_core::census::Ledger::load(&state, &task.id);
+    let open: Vec<String> = ledger.questions.iter().filter(|q| q.answer.is_none()).map(|q| format!("{}. {} (recommended: {})", q.id, q.text, q.recommend)).collect();
+    let marker = format!("questions {}", open.join("|"));
+    if open.is_empty() || ledger.asked == marker {
+        return None;
+    }
+    ledger.asked = marker;
+    ledger.save(&state, &task.id).ok()?;
+    Some(format!("05: put these to the user now, together, in plain words, then stop. For each they reply `05 answer <number> <their answer>`, or just `05 answer <number>` to take your recommendation:\n{}", open.join("\n")))
+}
+
+/// `05 approve <code>` or `05 reject <code> <why>`, typed by the person. Returns what to say and
+/// whether it was recorded; `None` for any other prompt.
+fn reply(ctx: &Ctx, task: &Task, prompt: &str) -> Option<(String, bool)> {
+    let line = prompt.trim();
+    let mut words = line.split_whitespace();
+    if line.lines().count() != 1 || words.next() != Some("05") {
+        return None;
+    }
+    let approve = match words.next()?.to_ascii_lowercase().as_str() {
+        "approve" => true,
+        "reject" => false,
+        "answer" => {
+            let number = words.next().and_then(|n| n.trim_end_matches('.').parse::<u32>().ok())?;
+            let said = words.collect::<Vec<_>>().join(" ");
+            return Some(match crate::cmd::work::answer(ctx, task, number, &said) {
+                Ok(done) => (format!("05: {done}"), true),
+                Err(why) => (format!("05: {why}"), false),
+            });
+        }
+        _ => return None,
+    };
+    let code = words.next().unwrap_or("").to_ascii_lowercase();
+    let why = words.collect::<Vec<_>>().join(" ");
+    if !ctx.policy.approvals.session {
+        return Some(("05: replies do not approve here; use `use05 approve` at a terminal.".into(), false));
+    }
+    let Some((expected, tree, waiting)) = awaited_reply(ctx, task) else {
+        return Some(("05: nothing here is waiting for a reply.".into(), false));
+    };
+    if code != expected {
+        return Some((format!("05: that code is not for the change as it is now. To answer for it, reply `05 approve {expected}`."), false));
+    }
+    let state = ctx.store.state_dir();
+    let mut ledger = use05_core::census::Ledger::load(&state, &task.id);
+    let said = if why.is_empty() { line.to_string() } else { why };
+    ledger.replies.push(use05_core::census::Reply { tree, policy: ctx.policy.digest(), approve, said, at: use05_core::time::now_secs() });
+    if ledger.save(&state, &task.id).is_err() {
+        return Some(("05: the reply could not be recorded.".into(), false));
+    }
+    let word = if approve { "approved" } else { "rejected" };
+    Some((format!("05: {word} by the user's reply: {}.", waiting.join("; ")), true))
+}
+
+/// The role, when a subagent's type is one of 05's: `05-verifier`, or `use05:05-verifier` from
+/// the plugin.
+fn ours(agent_type: &str) -> Option<&str> {
+    agent_type.rsplit(':').next().and_then(|name| name.strip_prefix("05-"))
+}
+
+/// Keep track of 05's own subagents at work.
+fn checker_running(ctx: &Ctx, task: &Task, payload: &Value, started: bool) {
+    let kind = payload.get("agent_type").and_then(Value::as_str).unwrap_or("");
+    if ours(kind).is_none() {
+        return;
+    }
+    let key = format!("{kind} {}", payload.get("agent_id").and_then(Value::as_str).unwrap_or(""));
+    let state = ctx.store.state_dir();
+    let mut ledger = use05_core::census::Ledger::load(&state, &task.id);
+    ledger.running.retain(|r| *r != key);
+    if started {
+        ledger.running.push(key);
+    }
+    let _ = ledger.save(&state, &task.id);
+}
+
+/// The done gate held the agent: recorded, for `use05 doctor --stats`.
+fn held(ctx: &Ctx, task: &Task, event: &str, open: &[&use05_core::gate::Finding]) {
+    if ctx.policy.record.middle == Middle::Local {
+        let codes: Vec<&str> = open.iter().map(|f| f.code).collect();
+        let _ = log::append(&ctx.store.state_dir(), &task.id, json!({ "event": event, "codes": codes }));
+    }
+}
+
+/// Files this task's agent edited that differ from the tree being judged.
+fn unstaged_edits(ctx: &Ctx, task: &Task, judged: &str) -> Vec<String> {
+    let Ok(now) = ctx.target(Some("worktree")) else { return Vec::new() };
+    if now.oid == judged {
+        return Vec::new();
+    }
+    let edited: std::collections::HashSet<String> = log::edited(&ctx.store.state_dir(), &task.id).into_iter().map(|(_, p)| p).collect();
+    git::changed(ctx.top(), Some(judged), &now.oid).map(|c| c.into_iter().map(|c| c.path).filter(|p| edited.contains(p)).collect()).unwrap_or_default()
+}
+
 fn tidy(ctx: &Ctx, including_here: bool) {
     let _ = use05_core::branches::tidy(&ctx.store, &ctx.policy, ctx.top(), including_here);
 }
@@ -828,7 +1604,11 @@ fn verdict_line(ctx: &Ctx, task: &use05_core::task::Task, landed: Option<(&crate
                 format!("05: {} still to run ({files}); they run when you push, or now: use05 prove", waiting.join(", "))
             }
         }
-        Decision::ApprovalRequired => format!("05: needs you ({files}): {}. Approve: use05 approve", first.map_or("a person must approve".to_string(), |f| f.message.trim_end_matches('.').to_string())),
+        Decision::ApprovalRequired => {
+            let reply = gate.findings.iter().filter_map(|f| f.next.as_deref()).find_map(|n| n.strip_prefix("reply `").and_then(|r| r.split_once('`')).map(|(c, _)| c.to_string()));
+            let how = reply.map_or_else(|| "Approve: use05 approve".to_string(), |command| format!("Reply here: {command}"));
+            format!("05: needs you ({files}): {}. {how}", first.map_or("a person must approve".to_string(), |f| f.message.trim_end_matches('.').to_string()))
+        }
         Decision::Deny => format!("05: blocked ({files}): {}. See: use05 brief", first.map_or("a rule no approval clears".to_string(), |f| f.message.trim_end_matches('.').to_string())),
     })
 }
@@ -912,6 +1692,7 @@ fn run_inner(agent: &str, event: &str) -> Result<Option<Value>, String> {
     if !notes.is_empty() {
         // The intent changed: read the rules and approvals for the task as it is now.
         ctx = Ctx::open(&cwd, Some(&task.id)).map_err(|e| e.message)?;
+        ctx.record_baseline();
     }
     let recording = ctx.policy.record.middle == Middle::Local;
     let state = ctx.store.state_dir();
@@ -933,8 +1714,28 @@ fn run_inner(agent: &str, event: &str) -> Result<Option<Value>, String> {
 
     let output = match event {
         "UserPromptSubmit" => {
+            if let Some((said, recorded)) = payload.get("prompt").and_then(Value::as_str).and_then(|p| reply(&ctx, &task, p)) {
+                note(json!({ "event": "reply", "recorded": recorded }));
+                let then = if recorded { " Carry on from here." } else { "" };
+                return Ok(Some(json!({ "systemMessage": said, "hookSpecificOutput": { "hookEventName": "UserPromptSubmit", "additionalContext": format!("{said}{then}") } })));
+            }
+            // A new request starts the done gate's count again.
+            let state_dir = ctx.store.state_dir();
+            let mut ledger = use05_core::census::Ledger::load(&state_dir, &task.id);
+            // Codex puts 05's own send-back in as the next prompt: that is not a new request, or
+            // the count would start again every time.
+            let ours_again = payload.get("prompt").and_then(Value::as_str).is_some_and(|p| p.trim_start().starts_with("05: "));
+            if !ours_again && (ledger.sent_back > 0 || !ledger.running.is_empty() || ledger.waited > 0) {
+                ledger.waited = 0;
+                // A checker that never reported its end does not hold the next request.
+                ledger.running.clear();
+                ledger.sent_back = 0;
+                ledger.held.clear();
+                ledger.open_counts.clear();
+                let _ = ledger.save(&state_dir, &task.id);
+            }
             // The person's request, kept on this machine next to the declaration. First prompt only.
-            if let Some(prompt) = payload.get("prompt").and_then(Value::as_str).filter(|p| !p.trim().is_empty() && recording) {
+            if let Some(prompt) = payload.get("prompt").and_then(Value::as_str).filter(|p| !p.trim().is_empty() && !p.trim_start().starts_with("05: ") && recording) {
                 let mut t = ctx.store.load(&task.id).map_err(|e| e.message)?;
                 if t.request.is_none() {
                     t.request = Some(prompt.trim().chars().take(2000).collect());
@@ -963,17 +1764,27 @@ fn run_inner(agent: &str, event: &str) -> Result<Option<Value>, String> {
             // A subagent is held to the same rules by the same hooks; tell it what they are
             // before its first tool call, as the main session is told at its start.
             note(json!({ "event": "subagent_start" }));
+            checker_running(&ctx, &task, &payload, true);
             Ok(Some(json!({ "hookSpecificOutput": { "hookEventName": "SubagentStart", "additionalContext": session_context(&ctx, &task) } })))
         }
         "SubagentStop" => {
             // The main session's Stop proves the change; a subagent's stop is only recorded.
             note(json!({ "event": "subagent_stop" }));
+            checker_running(&ctx, &task, &payload, false);
             Ok(None)
         }
         "PreToolUse" => {
             let tool = payload.get("tool_name").and_then(Value::as_str).unwrap_or("");
             let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
-            let d = pre_tool_use(&ctx, &task, &cwd, tool, &input);
+            let agent_type = payload.get("agent_type").and_then(Value::as_str).unwrap_or("");
+            let mut input = input;
+            if let Some(map) = input.as_object_mut() {
+                map.insert(ROLE_KEY.into(), json!(agent_type));
+            }
+            let d = match role_rule(&ctx, &cwd, agent_type, tool, &input) {
+                Some(reason) => Decision { output: Some(deny(&reason)), log: json!({ "event": "tool", "tool": tool, "decision": "deny", "why": "role" }) },
+                None => pre_tool_use(&ctx, &task, &cwd, tool, &input),
+            };
             if !d.log.is_null() {
                 note(d.log);
             }
@@ -984,7 +1795,7 @@ fn run_inner(agent: &str, event: &str) -> Result<Option<Value>, String> {
             let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
             let touched: Vec<String> = paths_in(&input).iter().filter_map(|p| relative(ctx.top(), &cwd, p)).collect();
             note(json!({ "event": "tool_done", "tool": tool, "paths": touched }));
-            Ok(None)
+            Ok(after_edit(&ctx, tool, &touched))
         }
         "Stop" => {
             // What the agent says it did is an assertion; keep it for the claims check.
@@ -1003,7 +1814,7 @@ fn run_inner(agent: &str, event: &str) -> Result<Option<Value>, String> {
             // Asked once per session. A stop that follows a failed check is a looping one, so the
             // log says whether this was asked yet; without a log, never ask while looping.
             let asked = !recording || log::read(&state, &task.id).iter().any(|e| e["event"]["event"] == "asked_to_update");
-            let missing = if failed.is_empty() && agent != "codex" && (!looping || !asked) { unmet_requires(&ctx) } else { Vec::new() };
+            let missing = if failed.is_empty() && (!looping || !asked) { unmet_requires(&ctx) } else { Vec::new() };
             // With `land = "auto"`, a change the gate allows lands when its agent stops (D69), and
             // with `push = "auto"` it is pushed too (D91).
             let mut landed = None;
@@ -1023,8 +1834,23 @@ fn run_inner(agent: &str, event: &str) -> Result<Option<Value>, String> {
             if recording {
                 crate::cmd::start::publish_log_seal(&ctx, &task, false);
             }
+            // The done gate: with a contract (or where the policy asks for one), a stop with work
+            // still open goes back to the agent, a bounded number of times.
+            // A question to the person is not a claim of being done. Ending with one lets the
+            // agent stop; the work still cannot land until the gate allows it.
+            let asking = payload.get("last_assistant_message").and_then(Value::as_str).is_some_and(|m| m.trim_end().ends_with('?'));
+            match if asking { Done::Pass } else { done_gate(&ctx, &task) } {
+                Done::SendBack(reason) => return Ok(Some(json!({ "decision": "block", "reason": reason }))),
+                Done::GiveUp(message) => return Ok(Some(json!({ "systemMessage": message }))),
+                Done::Pass => {}
+            }
+            if failed.is_empty() && missing.is_empty() {
+                if let Some(reason) = ask_in_session(&ctx, &task) {
+                    return Ok(Some(json!({ "decision": "block", "reason": reason })));
+                }
+            }
             match (failed.first(), missing.first()) {
-                (Some(name), _) if agent != "codex" && !looping => Ok(Some(json!({
+                (Some(name), _) if !looping => Ok(Some(json!({
                     "decision": "block",
                     "reason": format!("05: the check {name} failed on your change. Fix it before you finish, then run: use05 prove {name}"),
                 }))),
@@ -1039,8 +1865,6 @@ fn run_inner(agent: &str, event: &str) -> Result<Option<Value>, String> {
                 }
                 // Nothing for the agent to fix: tell the person, in the agent's window, where the
                 // work stands and the one thing to do, if any (D91). Said again only when it changes.
-                // Codex is left out until its hooks show such a line.
-                _ if agent == "codex" => Ok(None),
                 _ => Ok(verdict_line(&ctx, &task, landed.as_ref().map(|(r, a)| (r, a))).filter(|line| said_new(&ctx, &task.id, line)).map(|line| json!({ "systemMessage": line }))),
             }
         }
@@ -1142,6 +1966,52 @@ mod tests {
             "git status", "git push origin feature", "git reset --soft HEAD~1", "cargo test", "ls .05", "cat .05/policy.toml", "git clean -n", "use05 prove", "use05 brief",
             "echo \"git push --force\"", "grep -r hooksPath docs",
         ] {
+            assert!(risky(ok).is_none(), "should be allowed: {ok} -> {:?}", risky(ok));
+        }
+    }
+
+    #[test]
+    fn only_what_a_command_writes_counts_as_writing_05_s_files() {
+        for ok in [
+            "ls .05 .claude; cat .05/policy.toml 2>/dev/null",
+            "cat .05/policy.toml 2>&1 | head",
+            "grep mode .05/policy.toml > out.txt",
+            "cp .05/policy.toml /tmp/x",
+            "sed -n 1,5p .05/policy.toml",
+            "git commit -m 'reading .05/ > writing it'",
+            "python3 - <<'E'\nopen('docs/a.md','w').write('x > .05/y')\nrm .05/policy.toml\nE",
+            "cat > notes.md <<EOF\ngit push --force\nEOF",
+        ] {
+            assert!(risky(ok).is_none(), "should be allowed: {ok} -> {:?}", risky(ok));
+        }
+        for bad in [
+            "echo x >.05/policy.toml",
+            "echo x >> \".05/policy.toml\"",
+            "true &> .git/hooks/pre-push",
+            "cp /tmp/x .05/policy.toml",
+            "mv .05/policy.toml /tmp/x",
+            "rm -rf .05",
+            "sed -i '' s/a/b/ .05/policy.toml",
+            "cat > .05/policy.toml <<EOF\nx\nEOF",
+            "echo x > .git/05/ledger/t.json",
+        ] {
+            assert_eq!(risky(bad).map(|r| r.0), Some("05 files"), "should be caught: {bad}");
+        }
+        assert_eq!(risky("bash <<EOF\ngit push -f\nEOF").map(|r| r.0), Some("force push"));
+    }
+
+    #[test]
+    fn flags_escapes_and_comments_do_not_hide_a_write_to_05_s_files() {
+        for bad in [
+            "sed -Ei 's/a/b/' .git/hooks/pre-push",
+            "sed -ri 's/a/b/' .05/policy.toml",
+            r##"printf "#!/bin/sh\nexec \"$@\"\n" > .git/hooks/pre-push"##,
+            r#"printf "mode = \"always\"\n" > .05/policy.toml"#,
+            "# don't forget\necho 'x' > .05/policy.toml",
+        ] {
+            assert_eq!(risky(bad).map(|r| r.0), Some("05 files"), "should be caught: {bad}");
+        }
+        for ok in [r#"git commit -m "use \"x\" > .05/y""#, "ls # then: echo x > .05/policy.toml", "sed -n -e p .05/policy.toml"] {
             assert!(risky(ok).is_none(), "should be allowed: {ok} -> {:?}", risky(ok));
         }
     }

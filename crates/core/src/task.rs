@@ -44,6 +44,9 @@ pub struct Task {
     /// When the current intent was sealed, RFC 3339. Edits before it were made undeclared.
     #[serde(default)]
     pub sealed: Option<String>,
+    /// When it first declared, to the nanosecond: of two agents claiming an area, who came first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_declared: Option<u128>,
     /// Earlier declarations of this task, oldest first.
     #[serde(default)]
     pub revisions: Vec<Revision>,
@@ -164,6 +167,7 @@ impl Store {
             finished: None,
             session: session.map(str::to_string),
             sealed: None,
+            first_declared: None,
             revisions: Vec::new(),
             request: None,
             head: None,
@@ -200,6 +204,7 @@ impl Store {
             finished: None,
             session: None,
             sealed: None,
+            first_declared: None,
             revisions: Vec::new(),
             request: None,
             head: None,
@@ -278,11 +283,38 @@ impl Store {
 
     /// Seal a declaration into `task`: the title and card become its intent from now on. An
     /// earlier card is kept as a revision, so a brief can show both.
-    pub fn declare(&self, task: &mut Task, title: &str, card: Option<IntentCard>) -> Result<()> {
+    pub fn declare(&self, task: &mut Task, title: &str, mut card: Option<IntentCard>) -> Result<()> {
         let now = now_rfc3339();
+        // A contract is not dropped by declaring again without one: a plan may be rewritten, and
+        // what the task has to show stays.
+        if let Some(held) = task.intent.as_ref().filter(|c| c.class.is_some()) {
+            let next = card.get_or_insert_with(|| held.clone());
+            if next.class.is_none() {
+                // Declaring one more thing (an analysis, a goal) does not drop the rest of the plan.
+                if next.scope.include.is_empty() && next.scope.exclude.is_empty() {
+                    next.scope = held.scope.clone();
+                }
+                if next.goal.is_empty() {
+                    next.goal = held.goal.clone();
+                }
+                if next.acceptance.is_empty() {
+                    next.acceptance = held.acceptance.clone();
+                }
+                next.no_new_dependencies |= held.no_new_dependencies;
+                next.target = next.target.take().or_else(|| held.target.clone());
+                next.class = held.class;
+                next.criteria = held.criteria.clone();
+                next.census = held.census.clone();
+                next.allow = held.allow.clone();
+                if next.analysis.is_empty() {
+                    next.analysis = held.analysis.clone();
+                }
+            }
+        }
         if let (Some(old), Some(old_sha)) = (task.intent.take(), task.intent_sha256.take()) {
             task.revisions.push(Revision { intent: old, intent_sha256: old_sha, sealed: task.sealed.clone().unwrap_or_else(|| now.clone()) });
         }
+        task.first_declared = task.first_declared.or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_nanos()));
         if !title.trim().is_empty() {
             task.title = title.trim().to_string();
         }
@@ -310,7 +342,11 @@ pub fn declared_late(store: &Store, task: &Task) -> Vec<String> {
     if !card.has_scope() {
         return Vec::new();
     }
-    let mut late: Vec<String> = crate::log::edited(&store.state_dir(), &task.id).into_iter().filter(|(t, p)| *t < sealed && card.allows(p)).map(|(_, p)| p).collect();
+    // An edit is late only if no plan that covered the file had been sealed when it was made:
+    // declaring again does not make earlier, planned work late.
+    let earlier: Vec<(u64, &IntentCard)> = task.revisions.iter().filter_map(|r| crate::time::parse_rfc3339(&r.sealed).map(|at| (at, &r.intent))).filter(|(_, c)| c.has_scope()).collect();
+    let planned_at = |p: &str| earlier.iter().filter(|(_, c)| c.allows(p)).map(|(at, _)| *at).min().unwrap_or(sealed);
+    let mut late: Vec<String> = crate::log::edited(&store.state_dir(), &task.id).into_iter().filter(|(t, p)| card.allows(p) && *t < planned_at(p)).map(|(_, p)| p).collect();
     late.sort();
     late.dedup();
     late
@@ -326,6 +362,21 @@ fn write(path: &Path, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declaring_again_without_a_class_keeps_the_contract() {
+        let dir = repo();
+        let store = Store::open(dir.path()).unwrap();
+        let mut task = store.create("Fix it", "agent:test", None, None).unwrap();
+        let contract = IntentCard { class: Some(crate::contract::TaskClass::Bugfix), census: vec!["ui".into()], allow: vec!["todo".into()], ..IntentCard::default() };
+        store.declare(&mut task, "Fix it", Some(contract.clone())).unwrap();
+        store.declare(&mut task, "Fix it better", Some(IntentCard { goal: "wider".into(), ..IntentCard::default() })).unwrap();
+        let now = task.intent.clone().unwrap();
+        assert_eq!((now.class, now.census, now.allow, now.goal.as_str()), (contract.class, contract.census.clone(), contract.allow.clone(), "wider"));
+        store.declare(&mut task, "Fix it", None).unwrap();
+        assert_eq!(task.intent.as_ref().and_then(|c| c.class), contract.class);
+        assert_eq!(task.intent_sha256, task.intent.as_ref().map(IntentCard::digest));
+    }
     use serde_json::json;
     use std::process::Command;
 

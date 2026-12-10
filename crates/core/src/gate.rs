@@ -8,10 +8,11 @@ use serde::Serialize;
 use use05_receipt::{ApprovalScope, Decision as Vote, Status};
 
 use crate::claims::{self, Judged, Observed};
+use crate::contract::TaskClass;
 use crate::error::Result;
 use crate::evidence::{Found, Holder, Signed, Signer, Trust, classify};
 use crate::git::{self, Change};
-use crate::intent::{Risk, is_dependency_file, is_protected, risk_of_paths};
+use crate::intent::{IntentCard, Risk, is_dependency_file, is_protected, risk_of_paths};
 use crate::policy::{IntentMode, Policy, Role, Severity, same_person};
 use crate::store;
 use crate::task::Task;
@@ -76,15 +77,15 @@ impl Finding {
     pub fn new(code: &'static str, effect: Effect, message: impl Into<String>) -> Finding {
         Finding { code, effect, message: message.into(), paths: Vec::new(), next: None, approvable: false }
     }
-    fn paths(mut self, paths: Vec<String>) -> Finding {
+    pub(crate) fn paths(mut self, paths: Vec<String>) -> Finding {
         self.paths = paths;
         self
     }
-    fn next(mut self, next: impl Into<String>) -> Finding {
+    pub(crate) fn next(mut self, next: impl Into<String>) -> Finding {
         self.next = Some(next.into());
         self
     }
-    fn approvable(mut self) -> Finding {
+    pub(crate) fn approvable(mut self) -> Finding {
         self.approvable = true;
         self
     }
@@ -343,8 +344,17 @@ pub struct BypassInfo {
     pub suppressed: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SignOff {
+    pub role: String,
+    pub pass: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct GateResult {
+    /// What the checking roles said of this exact tree, the latest of each.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub signed_off: Vec<SignOff>,
     pub decision: Decision,
     pub findings: Vec<Finding>,
     pub checks: Vec<CheckStatus>,
@@ -383,6 +393,7 @@ impl GateResult {
     /// shows it: its findings and nothing else.
     pub fn of_findings(decision: Decision, findings: Vec<Finding>, policy_sha256: String) -> GateResult {
         GateResult {
+            signed_off: Vec::new(),
             decision,
             findings,
             checks: Vec::new(),
@@ -437,6 +448,26 @@ pub struct GateInput<'a> {
     pub pushing_to: Option<&'a str>,
     /// The host's default branch, when CI knows it: where work lands unless the policy names a target.
     pub default_branch: Option<&'a str>,
+    /// Census items of this task still open, and those marked exempt, each as "census: item".
+    /// Whoever calls the gate takes the census; elsewhere than this machine both are empty.
+    pub census_open: &'a [String],
+    pub census_exempt: &'a [String],
+    /// Sign-offs recorded for this task, where its ledger is. `None` elsewhere (CI), where they
+    /// are neither seen nor asked for.
+    pub reviews: Option<&'a [crate::census::Review]>,
+    /// Every item of the task's censuses as they stand, done or not.
+    pub census_items: &'a [String],
+    /// The skills the agent used, where that is known. `None` elsewhere.
+    pub skills: Option<&'a [String]>,
+    /// The person's replies in the session, where the task's ledger is. `None` elsewhere.
+    pub replies: Option<&'a [crate::census::Reply]>,
+    /// Questions waiting for a person's answer.
+    pub questions: &'a [crate::work::Question],
+}
+
+/// The files that are 05's own rules and enforcement: no reply in a chat approves a change to them.
+fn is_enforcement(path: &str) -> bool {
+    path.starts_with(".05/") || path.starts_with(".claude/agents/05-") || path.starts_with(".github/workflows/05") ||[".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json"].contains(&path)
 }
 
 /// How far behind origin a task's work started, as the hook saw it when the session began.
@@ -457,6 +488,7 @@ pub fn task_from_receipts(found: &crate::evidence::Found, target_tree: &str) -> 
     let declared = found.declarations.iter().filter(|d| &d.statement.predicate.task == id).max_by(|a, b| a.statement.predicate.sealed.cmp(&b.statement.predicate.sealed));
     let card: Option<crate::intent::IntentCard> = declared.and_then(|d| serde_json::from_value(d.statement.predicate.card.clone()).ok());
     let task = Task {
+        first_declared: None,
         id: id.clone(),
         title: declared.map(|d| d.statement.predicate.title.clone()).unwrap_or_else(|| "Agent work".into()),
         author: declared.map(|d| d.statement.predicate.author.clone()).unwrap_or_else(|| "unverified".into()),
@@ -592,6 +624,241 @@ fn effect_for(severity: Severity) -> Option<Effect> {
         Severity::Approval => Some(Effect::Approval),
         Severity::Deny => Some(Effect::Deny),
     }
+}
+
+/// What a task under a contract, and the policy's `[done]` rules, ask on top of the rest: nothing
+/// left out quietly, each criterion proved (and failing before, where that is what it shows), the
+/// census covered. Returns the findings and the criteria as checks.
+fn contract_findings(input: &GateInput<'_>, changes: &[Change], card: Option<&IntentCard>, all: &mut Option<Found>) -> Result<(Vec<Finding>, Vec<CheckStatus>)> {
+    let policy = input.policy;
+    let done = &policy.done;
+    let mut findings = Vec::new();
+    let mut checks = Vec::new();
+
+    if done.warn_file_lines > 0 {
+        let long: Vec<String> = changes.iter().filter(|c| c.status != 'D' && !is_dependency_file(&c.path)).filter(|c| git::blob_at(input.top, input.target_tree, &c.path).is_some_and(|b| b.iter().filter(|x| **x == b'\n').count() > done.warn_file_lines as usize)).map(|c| c.path.clone()).collect();
+        if !long.is_empty() {
+            findings.push(Finding::new("FILE_LONG", Effect::Warn, format!("{} changed file(s) are past {} lines", long.len(), done.warn_file_lines)).paths(long));
+        }
+    }
+    if done.max_minutes > 0 {
+        let started = input.task.and_then(|t| crate::time::parse_rfc3339(&t.created));
+        if started.is_some_and(|s| input.now.saturating_sub(s) > u64::from(done.max_minutes) * 60) {
+            findings.push(Finding::new("OVER_BUDGET", Effect::Warn, format!("this task has been open past its budget of {} minutes", done.max_minutes)));
+        }
+    }
+    if !policy.git.branch.is_empty() {
+        let branch = input.task.and_then(|t| t.branch.as_deref());
+        if let (Some(branch), Ok(wanted)) = (branch.filter(|b| !crate::branches::is_kept(policy, b)), regex::Regex::new(&policy.git.branch)) {
+            if !wanted.is_match(branch) {
+                findings.push(Finding::new("BRANCH_NAME", Effect::Deny, format!("the branch {branch:?} is not named as the policy asks ({})", policy.git.branch)).next("git branch -m <a name that matches>"));
+            }
+        }
+    }
+
+    if done.max_file_lines > 0 {
+        let lines = |rev: Option<&str>, path: &str| rev.and_then(|r| git::blob_at(input.top, r, path)).map_or(0, |b| b.iter().filter(|c| **c == b'\n').count());
+        let grown: Vec<String> = changes
+            .iter()
+            .filter(|c| c.status != 'D' && !is_dependency_file(&c.path))
+            .filter(|c| {
+                let now = lines(Some(input.target_tree), &c.path);
+                // Only the change that takes a file past the limit: a small fix to a file that
+                // was already long is not made to split it.
+                now > done.max_file_lines as usize && lines(input.base_tree, &c.path) <= done.max_file_lines as usize
+            })
+            .map(|c| c.path.clone())
+            .collect();
+        if !grown.is_empty() {
+            findings.push(Finding::new("FILE_TOO_LARGE", Effect::Deny, format!("{} file(s) grew past {} lines", grown.len(), done.max_file_lines)).paths(grown).next("split them"));
+        }
+    }
+
+    let class = card.and_then(|c| c.class);
+    findings.extend(crate::rules::findings(input.top, input.base_tree, input.target_tree, policy, class, changes)?);
+    if let Some(used) = input.skills {
+        findings.extend(crate::rules::skills_missing(policy, class, changes, used));
+    }
+
+    let Some((card, class)) = card.and_then(|c| c.class.map(|class| (c, class))) else {
+        if done.require_contract && input.task.is_some() {
+            findings.push(Finding::new("CONTRACT_REQUIRED", Effect::Wait, "policy asks every task to say what class it is").next("use05 start \"<the task>\" --class <feature|bugfix|refactor|audit-fix|behavior-change|perf|infra|small> --scope \"<paths>\""));
+        }
+        return Ok((findings, checks));
+    };
+
+    // A small task is held lightly only while it stays small.
+    let mut class = class;
+    if class == TaskClass::Small {
+        let mut lines = 0;
+        if changes.len() <= done.small_files as usize {
+            for c in changes {
+                let (removed, added) = git::diff_hunks(input.top, input.base_tree, input.target_tree, &c.path)?;
+                lines += removed.len().max(added.len());
+            }
+        }
+        if changes.len() > done.small_files as usize || lines > done.small_lines as usize {
+            class = TaskClass::Feature;
+            findings.push(Finding::new("TASK_PROMOTED", Effect::Info, format!("declared small, but larger than {} files or {} lines, so it is held as a feature", done.small_files, done.small_lines)));
+        }
+    }
+
+    // What was promised first holds: a plan may add to it, not take from it.
+    if let Some(first) = input.task.and_then(|t| t.revisions.first()).map(|r| &r.intent) {
+        let dropped: Vec<&str> = first.criteria.iter().filter(|c| !card.criteria.iter().any(|n| n.id == c.id && n.run == c.run)).map(|c| c.id.as_str()).collect();
+        let reclassed = first.class.is_some_and(|c| card.class != Some(c));
+        if !dropped.is_empty() || reclassed {
+            let what = if dropped.is_empty() { "the class".to_string() } else { format!("the criteria {}", dropped.join(", ")) };
+            findings.push(Finding::new("CRITERIA_CHANGED", Effect::Approval, format!("{what} changed after the first plan")).approvable().next("restore them, or ask a person: use05 approve --outcome"));
+        }
+    }
+
+    // Silent shrinking. The agent takes it out, unless the plan permits that kind: then a person
+    // confirms it once.
+    let shrunk = crate::shrink::analyse(input.top, input.base_tree, input.target_tree, changes)?;
+    for (kind, code, what) in [
+        ("todo", "SHRINK_TODO", "TODO or FIXME markers, or stand-ins for code, were added"),
+        ("skip", "SHRINK_SKIP", "tests were skipped or focused"),
+        ("flag-off", "SHRINK_FLAG_OFF", "a flag or feature switch was added already off"),
+        ("config", "SHRINK_CONFIG", "settings that decide what the checks check were changed"),
+        ("baseline", "SHRINK_BASELINE", "recorded screenshots the tests compare against were changed"),
+        ("commented", "SHRINK_COMMENTED", "code was left in as comments"),
+        ("swallow", "SHRINK_SWALLOW", "errors are caught and dropped, so a failure would look like success"),
+        ("mock", "SHRINK_MOCK", "a stand-in for the real thing was added outside the tests"),
+    ] {
+        let mut paths: Vec<String> = shrunk.iter().filter(|s| s.kind == kind).map(|s| match s.line { Some(n) => format!("{}:{n}", s.path), None => s.path.clone() }).collect();
+        if paths.is_empty() {
+            continue;
+        }
+        paths.dedup();
+        let permitted = card.allow.iter().any(|a| a == kind);
+        // Check settings are sometimes the work itself, which no rule can tell: a person confirms.
+        findings.push(if permitted || kind == "config" || kind == "baseline" {
+            let said = if permitted { format!("{what}, as the plan permits") } else { what.to_string() };
+            Finding::new(code, Effect::Approval, said).paths(paths).approvable().next("use05 approve --outcome")
+        } else {
+            Finding::new(code, Effect::Deny, what).paths(paths).next(format!("finish the work and take it out; if it is meant, say so in the plan (a card file with allow = [\"{kind}\"]) and a person confirms it"))
+        });
+    }
+
+    if class.needs_criteria() && card.criteria.is_empty() {
+        findings.push(Finding::new("CRITERION_MISSING", Effect::Wait, format!("a {} task declares at least one acceptance criterion, a command that passes only when what was asked for is there", class.word())).next("declare it: use05 start \"<the task>\" --class <the class> --criterion \"<command that passes only when it is done>\""));
+    }
+    let at_tree = classify(input.trust, &store::find(input.top, input.target_tree));
+    let (evidence, _) = evidence_for(&at_tree, input.target_tree, input.target_digest);
+    let before = input.base_tree.map(|b| classify(input.trust, &store::find(input.top, b)));
+    for criterion in &card.criteria {
+        if criterion.run.is_empty() {
+            findings.push(Finding::new("CRITERION_MISSING", Effect::Wait, format!("the criterion {:?} names no command", criterion.id)));
+            continue;
+        }
+        let command = criterion.run.iter().map(|a| shell_word(a)).collect::<Vec<_>>().join(" ");
+        let def = crate::policy::CheckDef { name: criterion.id.clone(), run: criterion.run.clone(), ..Default::default() };
+        let at = Proof { top: input.top, policy, trust: input.trust, tree: input.target_tree, evidence: &evidence, prove_on: "" };
+        let (status, finding) = judge_check(&def, true, true, &at, all);
+        if let Some(mut f) = finding {
+            f.next = Some(format!("use05 prove -- {command}"));
+            findings.push(f);
+        }
+        checks.push(status);
+        let missing: Vec<String> = criterion.artifacts.iter().filter(|a| !input.top.join(a).is_file()).cloned().collect();
+        // Proof files stay on the machine that made them, so they are asked for only there.
+        if !missing.is_empty() && input.replies.is_some() {
+            findings.push(Finding::new("ARTIFACT_MISSING", Effect::Wait, format!("the criterion {:?} promised proof that is not there", criterion.id)).paths(missing).next("run what produces it"));
+        }
+        // With no base there is no "before" to fail on.
+        if class.needs_baseline() && input.base_tree.is_some() {
+            let failed_before = before.as_ref().is_some_and(|found| {
+                found.evidence.iter().any(|e| {
+                    e.statement.predicate.command.argv == criterion.run
+                        && policy.evidence.accept.contains(&e.signer.role)
+                        && e.statement.predicate.result.status == Status::Failed
+                        && e.statement.tree_subject().is_some_and(|(oid, _)| Some(oid) == input.base_tree)
+                })
+            });
+            if !failed_before {
+                findings.push(
+                    Finding::new("BASELINE_UNPROVEN", Effect::Wait, format!("the criterion {:?} has not been seen to fail before the change, so passing shows nothing about it", criterion.id))
+                        .next(format!("use05 prove --tree {} -- {command}", input.base_tree.unwrap_or("<base>"))),
+                );
+            }
+        }
+    }
+
+    if (class.needs_census() || (class.takes_census() && !policy.census.is_empty())) && card.census.is_empty() {
+        let known = policy.census.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ");
+        let which = if known.is_empty() { "<name>".to_string() } else { format!("<one of: {known}>") };
+        findings.push(Finding::new("CENSUS_MISSING", Effect::Wait, format!("a {} task names the census it must cover", class.word())).next(format!("declare it: use05 start \"<the task>\" --class {} --census {which}", class.word())));
+    }
+    for name in card.census.iter().filter(|n| !policy.census.iter().any(|c| &c.name == *n)) {
+        findings.push(Finding::new("CENSUS_UNDEFINED", Effect::Wait, format!("the policy defines no census named {name:?}")));
+    }
+    if !input.census_open.is_empty() {
+        findings.push(Finding::new("LEDGER_OPEN", Effect::Wait, format!("{} census item(s) are still open", input.census_open.len())).paths(input.census_open.to_vec()).next("do the work; an inventory item is then marked with use05 census done <census> <item> --by <check>, and a scanner's item goes when the scanner no longer lists it"));
+    }
+    if !input.census_exempt.is_empty() {
+        findings.push(Finding::new("LEDGER_EXEMPT", Effect::Approval, format!("{} census item(s) are marked exempt", input.census_exempt.len())).paths(input.census_exempt.to_vec()).approvable().next("use05 approve --outcome"));
+    }
+    if class.needs_analysis() && !changes.is_empty() {
+        findings.extend(crate::rules::analysis_findings(input.top, input.target_tree, &card.analysis, input.census_items));
+    }
+    // Specialists the policy asks for on this kind of change.
+    if let Some(reviews) = input.reviews {
+        let wanted: Vec<&str> = policy
+            .review
+            .iter()
+            .filter(|r| r.classes.is_empty() || r.classes.contains(&class))
+            .filter(|r| r.when.is_empty() || changes.iter().any(|c| r.when.iter().any(|p| crate::glob::matches(p, &c.path))))
+            .map(|r| r.role.as_str())
+            .filter(|role| !reviews.iter().rev().find(|x| x.role == *role && x.tree == input.target_tree).is_some_and(|x| x.pass))
+            .filter(|role| input.top.join(format!(".claude/agents/05-{role}.md")).exists())
+            .collect();
+        if !wanted.is_empty() {
+            findings.push(Finding::new("SPECIALIST_MISSING", Effect::Wait, format!("this change also needs the sign-off of: {}", wanted.join(", "))).next(format!("run the 05-{} subagent(s)", wanted.join(", 05-"))));
+        }
+    }
+    // The checking roles can hold the work back; they never stand in for the rules above.
+    if let Some(reviews) = input.reviews.filter(|_| done.verify && class != TaskClass::Small) {
+        let installed = ["verifier", "reviewer"].iter().all(|role| {
+            let file = format!(".claude/agents/05-{role}.md");
+            input.top.join(&file).exists() || input.base_tree.is_some_and(|base| git::blob_at(input.top, base, &file).is_some())
+        });
+        // Notes written after a sign-off do not undo it: no code changed.
+        let still = |tree: &str| tree == input.target_tree || git::changed(input.top, Some(tree), input.target_tree).is_ok_and(|c| !c.is_empty() && c.iter().all(|c| c.path.ends_with(".md")));
+        let (mut missing, mut blocked) = (Vec::new(), Vec::new());
+        for role in ["verifier", "reviewer"] {
+            match reviews.iter().rev().find(|r| r.role == role && (r.tree == input.target_tree || (r.pass && still(&r.tree)))) {
+                None => missing.push(format!("05-{role}")),
+                Some(r) if !r.pass => blocked.push(format!("{role}: {}", r.note)),
+                Some(_) => {}
+            }
+        }
+        if !blocked.is_empty() {
+            findings.push(Finding::new("REVIEW_BLOCKED", Effect::Deny, blocked.join("; ")).next("settle what was found, then have it checked again"));
+        }
+        if !installed {
+            findings.push(Finding::new("REVIEW_NOT_SET_UP", Effect::Warn, "the policy asks for sign-offs, but the checking subagents are not installed here, so none is asked for").next("a person runs: use05 init"));
+        } else if !missing.is_empty() {
+            // More work needs another look; so does a file a test run left behind, which is named.
+            let since = reviews.last().filter(|r| r.tree != input.target_tree).and_then(|r| git::changed(input.top, Some(&r.tree), input.target_tree).ok()).map(|c| c.into_iter().map(|c| c.path).collect::<Vec<_>>()).unwrap_or_default();
+            let mut finding = Finding::new("REVIEW_MISSING", Effect::Wait, format!("not signed off on this tree by {}", missing.join(" and "))).next(format!("run the {} subagent(s)", missing.join(" and ")));
+            if !since.is_empty() {
+                finding.message.push_str("; these changed since the last sign-off (ignore or delete files a test run leaves)");
+                finding = finding.paths(since);
+            }
+            findings.push(finding);
+        }
+    }
+    if class == TaskClass::Infra {
+        findings.push(Finding::new("INFRA_NEEDS_PERSON", Effect::Approval, "infrastructure changes are approved by a person").approvable().next("use05 approve --outcome"));
+    }
+    Ok((findings, checks))
+}
+
+/// One argument as a person would type it.
+fn shell_word(arg: &str) -> String {
+    let plain = !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:@,+".contains(c));
+    if plain { arg.to_string() } else { format!("'{}'", arg.replace('\'', "'\\''")) }
 }
 
 pub fn evaluate(input: &GateInput<'_>) -> Result<GateResult> {
@@ -789,7 +1056,9 @@ pub fn evaluate(input: &GateInput<'_>) -> Result<GateResult> {
     // ------------------------------------------------------------- weakened tests
     let weakened = crate::weakening::analyse(input.top, input.base_tree, input.target_tree, &changes)?;
     if !weakened.is_empty() {
-        if let Some(effect) = effect_for(policy.drift.tests) {
+        // Under a contract a weakened test is work left out, unless the plan said so.
+        let under_contract = card.filter(|c| c.class.is_some()).map(|c| if c.allow.iter().any(|a| a == "tests") { Effect::Approval } else { Effect::Deny });
+        if let Some(effect) = under_contract.or_else(|| effect_for(policy.drift.tests)) {
             let mut kinds: Vec<&str> = weakened.iter().map(|w| w.kind).collect();
             kinds.dedup();
             let mut paths: Vec<String> = weakened.iter().map(|w| w.path.clone()).collect();
@@ -803,6 +1072,11 @@ pub fn evaluate(input: &GateInput<'_>) -> Result<GateResult> {
             findings.push(f);
         }
     }
+
+    // ------------------------------------------------------------- the contract and the done rules
+    let (found, criteria) = contract_findings(input, &changes, card, &mut all_receipts)?;
+    findings.extend(found);
+    checks.extend(criteria);
 
     // ------------------------------------------------------------- claims
     let observed_store: Vec<(String, Vec<String>, Status)> = evidence
@@ -905,18 +1179,21 @@ pub fn evaluate(input: &GateInput<'_>) -> Result<GateResult> {
     if let Some(by) = rejected_by {
         findings.push(Finding::new("REJECTED", Effect::Deny, format!("{} rejected this outcome", by.name)));
     }
-    if changed_intent && !approved {
+    // A plan is approved only where the policy asks for it. Elsewhere it is recorded and compared,
+    // and a person approves the finished change.
+    let plan_approval = policy.intent.mode == IntentMode::Always;
+    if plan_approval && changed_intent && !approved {
         findings.push(Finding::new("INTENT_CHANGED", Effect::Approval, "the intent card changed after it was approved").approvable().next("use05 approve --intent"));
     }
     let protected_raised = findings.iter().any(|f| f.code == "PROTECTED_PATH");
-    let intent_rule = risk == Risk::High && card.is_some();
+    let intent_rule = plan_approval && risk == Risk::High && card.is_some();
     if intent_rule && !approved && !protected_raised {
         findings.push(Finding::new("INTENT_NOT_APPROVED", Effect::Approval, "this is a high-risk task and its intent has not been approved").approvable().next("use05 approve --intent"));
     }
     // A change in a risk category needs one person's approval, of the plan or of the outcome.
     if crate::risk::highest(&risk_reasons) >= Risk::Medium && !intent_rule && !protected_raised {
         let what = risk_reasons.iter().map(|r| format!("{} ({}): {} file(s)", r.category, r.level.word(), r.paths.len())).collect::<Vec<_>>().join("; ");
-        let next = if card.is_some() { "use05 approve --intent" } else { "use05 approve --outcome" };
+        let next = if plan_approval && card.is_some() { "use05 approve --intent" } else { "use05 approve --outcome" };
         findings.push(
             Finding::new("RISK_NOT_APPROVED", Effect::Approval, format!("this change is in a risk area and nobody approved it: {what}"))
                 .paths(risk_reasons.iter().flat_map(|r| r.paths.clone()).collect())
@@ -1094,6 +1371,43 @@ pub fn evaluate(input: &GateInput<'_>) -> Result<GateResult> {
         }
     }
 
+    // ------------------------------------------------------------- questions
+    // Not the agent's to settle, so it is never sent back for one; the change waits for it.
+    let waiting: Vec<String> = input.questions.iter().filter(|q| q.answer.is_none()).map(|q| format!("{}: {} (recommended: {})", q.id, q.text, q.recommend)).collect();
+    if !waiting.is_empty() {
+        findings.push(Finding::new("QUESTION_OPEN", Effect::Approval, format!("{} question(s) wait for a person", waiting.len())).paths(waiting).next("reply `05 answer <number> <your answer>` in the session, or use05 ask --answer <number> \"<answer>\" at a terminal"));
+    }
+
+    // ------------------------------------------------------------- a reply in the session
+    // Where the policy takes it, a person's typed reply clears what an approval clears, for the
+    // tree they were shown. It names nobody, so owner rules and hotfixes still need a signature.
+    // Only work an agent session did has a chat to reply in.
+    let in_a_session = input.task.and_then(|t| t.agent.as_ref()).is_some_and(|a| a.kind == "claude-code" || a.kind == "codex");
+    // A reply is one person at most, and names nobody: where two are asked, only signatures count.
+    if policy.approvals.session && policy.approvals.min <= 1 && in_a_session && !paths.iter().any(|p| is_enforcement(p)) {
+        let code = crate::census::reply_code(input.target_tree, &policy_sha256);
+        let reply = input.replies.and_then(|all| all.iter().rev().find(|r| r.tree == input.target_tree && r.policy == policy_sha256 && input.now.saturating_sub(r.at) < u64::from(policy.approvals.expire_days) * 86_400));
+        match reply {
+            Some(r) if !r.approve => findings.push(Finding::new("REJECTED", Effect::Deny, format!("rejected by a reply in the session: {}", r.said))),
+            Some(_) => {
+                let mut cleared = 0;
+                for f in findings.iter_mut().filter(|f| f.approvable && f.effect == Effect::Approval) {
+                    f.effect = Effect::Info;
+                    f.message.push_str(" (approved in the session)");
+                    cleared += 1;
+                }
+                if cleared > 0 {
+                    findings.push(Finding::new("SESSION_APPROVED", Effect::Info, "approved by a reply in the agent session, which proves less than a signed approval and is not seen by CI"));
+                }
+            }
+            None => {
+                for f in findings.iter_mut().filter(|f| f.approvable && f.effect == Effect::Approval) {
+                    f.next = Some(format!("reply `05 approve {code}` in the agent session, or use05 approve --outcome"));
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------- decision
     let worst = findings.iter().map(|f| f.effect).max().unwrap_or(Effect::Info);
     let mut decision = match worst {
@@ -1155,6 +1469,7 @@ pub fn evaluate(input: &GateInput<'_>) -> Result<GateResult> {
 
     findings.sort_by(|a, b| b.effect.cmp(&a.effect));
     Ok(GateResult {
+        signed_off: ["verifier", "reviewer"].iter().filter_map(|role| input.reviews.into_iter().flatten().rev().find(|r| r.role == *role && r.tree == input.target_tree).map(|r| SignOff { role: r.role.clone(), pass: r.pass })).collect(),
         decision,
         findings,
         checks,
